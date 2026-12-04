@@ -417,10 +417,10 @@ def _build_anvil_squad_features(
     k: int,
     mech_indices: list[int],
 ) -> np.ndarray:
-    """Build regime-aware feature vector separating Anvil-carrier slots from Standard-escort slots."""
+    """Build pooled hierarchical feature vector separating Anvil-carrier slots, Standard-escort slots & X=1/2/3 regime."""
     n = len(anvil_lists)
-    # 10 scalar slot-strength features + K anvil-slot archetype sum + K escort-slot archetype sum + len(mech_indices)
-    n_feats = 10 + 2 * k + len(mech_indices)
+    # 12 scalar features (incl. regime indicators is_x2, is_x3 & x2-escort frontline term) + 2*K slot archetypes + key mechanics
+    n_feats = 12 + 2 * k + len(mech_indices)
     out = np.zeros((n, n_feats), dtype=np.float64)
     full_squads = [a + e for a, e in zip(anvil_lists, escort_lists, strict=False)]
     x_mech_all = build_squad_mechanic_features(full_squads, static_lookup, static_fb, tel_lookup, tel_fb)
@@ -433,7 +433,7 @@ def _build_anvil_squad_features(
             a_t3 = np.array([float(champ_map[c]["eb_anvil_top3"]) for c in anv_ids])
             a_t1 = np.array([float(champ_map[c]["eb_anvil_top1"]) for c in anv_ids])
             a_sb = np.array([float(champ_map[c]["eb_sb_completion_rate"]) for c in anv_ids])
-            a_arch = np.sum([arch_lookup.get(c, arch_fb) for c in anv_ids], axis=0)
+            a_arch = np.mean([arch_lookup.get(c, arch_fb) for c in anv_ids], axis=0)
             a_t3_m, a_t3_min, a_t1_m, a_sb_m = (
                 float(a_t3.mean()),
                 float(a_t3.min()),
@@ -448,15 +448,15 @@ def _build_anvil_squad_features(
             if x_cnt == 1:
                 e_t3 = np.array(
                     [
-                        0.55 * float(champ_map[c]["eb_std_top3"])
-                        + 0.45 * float(champ_map[c]["eb_escort_x1_top3"])
+                        0.60 * float(champ_map[c]["eb_std_top3"])
+                        + 0.40 * float(champ_map[c]["eb_escort_x1_top3"])
                         for c in esc_ids
                     ]
                 )
                 e_t1 = np.array(
                     [
-                        0.55 * float(champ_map[c]["eb_std_top1"])
-                        + 0.45 * float(champ_map[c]["eb_escort_x1_top1"])
+                        0.60 * float(champ_map[c]["eb_std_top1"])
+                        + 0.40 * float(champ_map[c]["eb_escort_x1_top1"])
                         for c in esc_ids
                     ]
                 )
@@ -464,32 +464,36 @@ def _build_anvil_squad_features(
             else:
                 e_t3 = np.array(
                     [
-                        0.60 * float(champ_map[c]["eb_std_top3"])
-                        + 0.40 * float(champ_map[c]["eb_escort_x2_top3"])
+                        0.65 * float(champ_map[c]["eb_std_top3"])
+                        + 0.35 * float(champ_map[c]["eb_escort_x2_top3"])
                         for c in esc_ids
                     ]
                 )
                 e_t1 = np.array(
                     [
-                        0.60 * float(champ_map[c]["eb_std_top1"])
-                        + 0.40 * float(champ_map[c]["eb_escort_x2_top1"])
+                        0.65 * float(champ_map[c]["eb_std_top1"])
+                        + 0.35 * float(champ_map[c]["eb_escort_x2_top1"])
                         for c in esc_ids
                     ]
                 )
                 e_csb = np.array([float(champ_map[c]["eb_escort_x1_carrier_sb"]) for c in esc_ids])
-            e_arch = np.sum([arch_lookup.get(c, arch_fb) for c in esc_ids], axis=0)
+            e_arch = np.mean([arch_lookup.get(c, arch_fb) for c in esc_ids], axis=0)
             e_t3_m, e_t3_min, e_t1_m, e_csb_m = (
                 float(e_t3.mean()),
                 float(e_t3.min()),
                 float(e_t1.mean()),
                 float(e_csb.mean()),
             )
+            # Escort tankiness proxy (durability) specifically interacted with X=2 solo-escort regime
+            esc_dur = float(np.mean([float(static_lookup.get(c, static_fb)[1]) for c in esc_ids]))
         else:
             e_t3_m = e_t3_min = e_t1_m = e_csb_m = 0.0
             e_arch = np.zeros(k, dtype=np.float64)
+            esc_dur = 0.0
 
         scalars = [
-            float(x_cnt),
+            1.0 if x_cnt == 2 else 0.0,
+            1.0 if x_cnt == 3 else 0.0,
             a_t3_m,
             a_t3_min,
             a_t1_m,
@@ -499,15 +503,138 @@ def _build_anvil_squad_features(
             e_t1_m,
             e_csb_m,
             float(a_t3_m * e_t3_m) if (anv_ids and esc_ids) else 0.0,
+            esc_dur if x_cnt == 2 else 0.0,
         ]
         out[i] = np.concatenate([scalars, a_arch, e_arch, x_mech_key[i]])
+    return out
+
+
+def _fast_fold_champ_map(
+    train_parts: pl.DataFrame,
+    all_cids: list[int],
+    *,
+    prior_std: float = 15.0,
+    prior_anvil: float = 20.0,
+    prior_escort: float = 20.0,
+) -> dict[int, dict[str, float]]:
+    """Fast minimal per-champion Stat Anvil EB strength lookup for nested inner-OOF training."""
+    df = train_parts.filter(pl.col("placement") > 0).with_columns(
+        [
+            pl.col("build_mode").is_in(list(ANVIL_MODES)).alias("is_anvil_itt"),
+            pl.col("is_top_half").cast(pl.Float64).alias("win_f"),
+            pl.col("is_top1").cast(pl.Float64).alias("top1_f"),
+            pl.col("has_shardblade").cast(pl.Float64).alias("sb_f"),
+        ]
+    )
+    sq_agg = df.group_by(["match_id", "subteam_id"]).agg(
+        [
+            pl.col("is_anvil_itt").sum().cast(pl.Int32).alias("sq_anvil_cnt"),
+            pl.col("sb_f").sum().alias("sq_sb_cnt"),
+        ]
+    )
+    df = df.join(sq_agg, on=["match_id", "subteam_id"], how="left")
+
+    std_all = df.filter(~pl.col("is_anvil_itt"))
+    anv_all = df.filter(pl.col("is_anvil_itt"))
+    esc1_all = df.filter((pl.col("sq_anvil_cnt") == 1) & (~pl.col("is_anvil_itt")))
+    esc2_all = df.filter((pl.col("sq_anvil_cnt") == 2) & (~pl.col("is_anvil_itt")))
+
+    g_std_t3 = float(std_all["win_f"].mean() or 0.50)
+    g_std_t1 = float(std_all["top1_f"].mean() or 0.165)
+    g_anv_t3 = float(anv_all["win_f"].mean() or 0.42)
+    g_anv_t1 = float(anv_all["top1_f"].mean() or 0.18)
+    g_sb = float(anv_all["sb_f"].mean() or 0.72)
+    g_e1_t3 = float(esc1_all["win_f"].mean() or 0.46)
+    g_e1_t1 = float(esc1_all["top1_f"].mean() or 0.18)
+    g_e1_sb = float((esc1_all["sq_sb_cnt"] >= 1).cast(pl.Float64).mean() or 0.75)
+    g_e2_t3 = float(esc2_all["win_f"].mean() or 0.40)
+    g_e2_t1 = float(esc2_all["top1_f"].mean() or 0.19)
+
+    def _m(sub: pl.DataFrame) -> dict[int, tuple[int, float, float, float, float]]:
+        if sub.is_empty():
+            return {}
+        g = sub.group_by("champion_id").agg(
+            [
+                pl.len().alias("n"),
+                pl.col("win_f").sum().alias("sw"),
+                pl.col("top1_f").sum().alias("st1"),
+                pl.col("sb_f").sum().alias("ssb"),
+                (pl.col("sq_sb_cnt") >= 1).cast(pl.Float64).sum().alias("scsb"),
+            ]
+        )
+        return {
+            int(r[0]): (int(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5]))
+            for r in g.iter_rows()
+        }
+
+    ms, ma, me1, me2 = _m(std_all), _m(anv_all), _m(esc1_all), _m(esc2_all)
+    out: dict[int, dict[str, float]] = {}
+    for cid in all_cids:
+        ns, sws, st1s, _, _ = ms.get(cid, (0, 0.0, 0.0, 0.0, 0.0))
+        na, swa, st1a, ssba, _ = ma.get(cid, (0, 0.0, 0.0, 0.0, 0.0))
+        ne1, swe1, st1e1, _, scsbe1 = me1.get(cid, (0, 0.0, 0.0, 0.0, 0.0))
+        ne2, swe2, st1e2, _, _ = me2.get(cid, (0, 0.0, 0.0, 0.0, 0.0))
+        out[cid] = {
+            "eb_std_top3": (sws + prior_std * g_std_t3) / (ns + prior_std),
+            "eb_std_top1": (st1s + prior_std * g_std_t1) / (ns + prior_std),
+            "eb_anvil_top3": (swa + prior_anvil * g_anv_t3) / (na + prior_anvil),
+            "eb_anvil_top1": (st1a + prior_anvil * g_anv_t1) / (na + prior_anvil),
+            "eb_sb_completion_rate": (ssba + prior_anvil * g_sb) / (na + prior_anvil),
+            "eb_escort_x1_top3": (swe1 + prior_escort * g_e1_t3) / (ne1 + prior_escort),
+            "eb_escort_x1_top1": (st1e1 + prior_escort * g_e1_t1) / (ne1 + prior_escort),
+            "eb_escort_x1_carrier_sb": (scsbe1 + prior_escort * g_e1_sb) / (ne1 + prior_escort),
+            "eb_escort_x2_top3": (swe2 + prior_escort * g_e2_t3) / (ne2 + prior_escort),
+            "eb_escort_x2_top1": (st1e2 + prior_escort * g_e2_t1) / (ne2 + prior_escort),
+        }
+    return out
+
+
+def _build_nested_oof_anvil_features(
+    anv_lists: list[list[int]],
+    esc_lists: list[list[int]],
+    mids: np.ndarray,
+    parts_scope: pl.DataFrame,
+    all_cids: list[int],
+    arch_lookup: dict[int, np.ndarray],
+    static_lookup: dict[int, np.ndarray],
+    static_fb: np.ndarray,
+    tel_lookup: dict[int, np.ndarray],
+    tel_fb: np.ndarray,
+    k: int,
+    mech_indices: list[int],
+    inner_splits: int = 3,
+) -> np.ndarray:
+    """Compute leak-free nested inner-OOF Stat Anvil features to prevent Ridge target-encoding inflation."""
+    n = len(anv_lists)
+    n_feats = 12 + 2 * k + len(mech_indices)
+    out = np.zeros((n, n_feats), dtype=np.float64)
+    k_in = max(2, min(inner_splits, int(len(set(mids.tolist())))))
+    inner_gkf = GroupKFold(n_splits=k_in)
+    dummy = np.zeros(n, dtype=np.int32)
+    for _in_tr, in_va in inner_gkf.split(dummy, dummy, groups=mids):
+        # Exclude ONLY the held-out inner validation match_ids so all other independent matches inform champion stats
+        va_mids = set(mids[in_va].tolist())
+        in_parts = parts_scope.filter(~pl.col("match_id").is_in(list(va_mids)))
+        in_cmap = _fast_fold_champ_map(in_parts, all_cids)
+        out[in_va] = _build_anvil_squad_features(
+            [anv_lists[i] for i in in_va],
+            [esc_lists[i] for i in in_va],
+            in_cmap,
+            arch_lookup,
+            static_lookup,
+            static_fb,
+            tel_lookup,
+            tel_fb,
+            k,
+            mech_indices,
+        )
     return out
 
 
 def _fit_ridge_bundle(x: np.ndarray, y: np.ndarray) -> dict[str, Any]:
     sc = StandardScaler()
     xs = sc.fit_transform(x)
-    reg = RidgeCV(alphas=(50.0, 200.0, 1000.0, 5000.0, 20000.0)).fit(xs, y)
+    reg = RidgeCV(alphas=(200.0, 1000.0, 5000.0, 20000.0, 60000.0)).fit(xs, y)
     return {
         "mean": [float(v) for v in sc.mean_],
         "scale": [float(v) if float(v) > 1e-12 else 1.0 for v in sc.scale_],
@@ -592,44 +719,49 @@ def train_anvil_payload(
     mech_indices = [mech_idx_map[c] for c in _KEY_ANVIL_MECH_COLS]
 
     champ_map = {int(r["champion_id"]): r for r in champ_anvil_df.iter_rows(named=True)}
+    all_cids = sorted(champ_map.keys())
 
-    # Match-Grouped CV verification per regime (leak-free champion anvil profiles computed inside each fold!)
+    # Hierarchical partial pooling across all X in {1, 2, 3} Stat Anvil squads:
+    # shares carrier/escort/mechanic slopes across all ~13k anvil squads while preserving exact regime intercepts
+    # so smaller regimes (X=2, X=3) borrow statistical strength and avoid high-variance overfitting!
+    pooled_squads: list[dict[str, Any]] = []
+    for x_cnt in (1, 2, 3):
+        for s in squads_by_x[x_cnt]:
+            pooled_squads.append({**s, "x_cnt": x_cnt})
+
     cv_rows: list[dict[str, Any]] = []
     regime_models: dict[str, dict[str, Any]] = {}
 
-    for x_cnt in (1, 2, 3):
-        sq_list = squads_by_x[x_cnt]
-        n_sq = len(sq_list)
-        if n_sq < 15:
-            continue
+    if len(pooled_squads) >= 15:
+        n_all = len(pooled_squads)
+        mids_all = np.array([s["match_id"] for s in pooled_squads])
+        xcnt_all = np.array([s["x_cnt"] for s in pooled_squads], dtype=np.int32)
+        y_t3 = np.array([s["top3"] for s in pooled_squads], dtype=np.float64)
+        y_t1 = np.array([s["top1"] for s in pooled_squads], dtype=np.float64)
+        y_pl = np.array([s["place"] for s in pooled_squads], dtype=np.float64)
+        y_sb = np.array([s["sb_cnt"] / float(s["x_cnt"]) for s in pooled_squads], dtype=np.float64)
+        anv_all = [s["anvil"] for s in pooled_squads]
+        esc_all = [s["escort"] for s in pooled_squads]
 
-        mids = np.array([s["match_id"] for s in sq_list])
-        y_t3 = np.array([s["top3"] for s in sq_list], dtype=np.float64)
-        y_t1 = np.array([s["top1"] for s in sq_list], dtype=np.float64)
-        y_pl = np.array([s["place"] for s in sq_list], dtype=np.float64)
-        y_sb = np.array([s["sb_cnt"] / float(x_cnt) for s in sq_list], dtype=np.float64)
-        anv_lists = [s["anvil"] for s in sq_list]
-        esc_lists = [s["escort"] for s in sq_list]
-
-        unique_m = int(len(set(mids.tolist())))
+        unique_m = int(len(set(mids_all.tolist())))
         splits_eff = max(2, min(n_splits, unique_m))
-        oof_t3 = np.zeros(n_sq, dtype=np.float64)
-        oof_t1 = np.zeros(n_sq, dtype=np.float64)
-        oof_pl = np.zeros(n_sq, dtype=np.float64)
+        oof_t3 = np.zeros(n_all, dtype=np.float64)
+        oof_t1 = np.zeros(n_all, dtype=np.float64)
+        oof_pl = np.zeros(n_all, dtype=np.float64)
+        x_full_oof = np.zeros((n_all, 12 + 2 * clustering.k + len(mech_indices)), dtype=np.float64)
 
         gkf = GroupKFold(n_splits=splits_eff)
-        for tr_idx, te_idx in gkf.split(np.zeros(n_sq), y_t3.astype(np.int32), groups=mids):
-            tr_mids = set(mids[tr_idx].tolist())
-            tr_parts = ds.participants.filter(pl.col("match_id").is_in(list(tr_mids)))
-            fold_champ_df, _, _ = compute_champion_anvil_profiles(
-                tr_parts, ds.taxonomy, clustering.champion_profiles
-            )
-            fold_cmap = {int(r["champion_id"]): r for r in fold_champ_df.iter_rows(named=True)}
+        for tr_idx, te_idx in gkf.split(np.zeros(n_all), y_t3.astype(np.int32), groups=mids_all):
+            te_mids = set(mids_all[te_idx].tolist())
+            tr_parts = ds.participants.filter(~pl.col("match_id").is_in(list(te_mids)))
+            fold_cmap = _fast_fold_champ_map(tr_parts, all_cids)
 
-            x_tr = _build_anvil_squad_features(
-                [anv_lists[i] for i in tr_idx],
-                [esc_lists[i] for i in tr_idx],
-                fold_cmap,
+            x_tr = _build_nested_oof_anvil_features(
+                [anv_all[i] for i in tr_idx],
+                [esc_all[i] for i in tr_idx],
+                mids_all[tr_idx],
+                tr_parts,
+                all_cids,
                 arch_lookup,
                 static_lookup,
                 static_fb,
@@ -637,10 +769,11 @@ def train_anvil_payload(
                 tel_fb,
                 clustering.k,
                 mech_indices,
+                inner_splits=3,
             )
             x_te = _build_anvil_squad_features(
-                [anv_lists[i] for i in te_idx],
-                [esc_lists[i] for i in te_idx],
+                [anv_all[i] for i in te_idx],
+                [esc_all[i] for i in te_idx],
                 fold_cmap,
                 arch_lookup,
                 static_lookup,
@@ -650,6 +783,7 @@ def train_anvil_payload(
                 clustering.k,
                 mech_indices,
             )
+            x_full_oof[te_idx] = x_te
 
             b_t3 = _fit_ridge_bundle(x_tr, y_t3[tr_idx])
             b_t1 = _fit_ridge_bundle(x_tr, y_t1[tr_idx])
@@ -658,48 +792,41 @@ def train_anvil_payload(
             oof_t1[te_idx] = _predict_ridge_bundle(b_t1, x_te, 0.01, 0.90)
             oof_pl[te_idx] = _predict_ridge_bundle(b_pl, x_te, 1.0, 6.0)
 
-        auc_t3 = (
-            round(float(roc_auc_score(y_t3.astype(np.int32), oof_t3)), 4)
-            if len(np.unique(y_t3)) >= 2
-            else None
-        )
-        auc_t1 = (
-            round(float(roc_auc_score(y_t1.astype(np.int32), oof_t1)), 4)
-            if len(np.unique(y_t1)) >= 2
-            else None
-        )
-        rmse_pl = round(float(np.sqrt(mean_squared_error(y_pl, oof_pl))), 4)
-        cv_rows.append(
-            {
-                "anvil_slots": x_cnt,
-                "squads": n_sq,
-                "matches": unique_m,
-                "oof_place_rmse": rmse_pl,
-                "oof_top3_auc": auc_t3,
-                "oof_top1_auc": auc_t1,
-            }
-        )
+        # Report per-regime CV accuracy from the single pooled leak-free OOF predictions
+        for x_cnt in (1, 2, 3):
+            mask = xcnt_all == x_cnt
+            n_sub = int(mask.sum())
+            if n_sub < 5:
+                continue
+            yt3_s, yt1_s, ypl_s = y_t3[mask], y_t1[mask], y_pl[mask]
+            ot3_s, ot1_s, opl_s = oof_t3[mask], oof_t1[mask], oof_pl[mask]
+            cv_rows.append(
+                {
+                    "anvil_slots": x_cnt,
+                    "squads": n_sub,
+                    "matches": int(len(set(mids_all[mask].tolist()))),
+                    "oof_place_rmse": round(float(np.sqrt(mean_squared_error(ypl_s, opl_s))), 4),
+                    "oof_top3_auc": round(float(roc_auc_score(yt3_s.astype(np.int32), ot3_s)), 4)
+                    if len(np.unique(yt3_s)) >= 2
+                    else None,
+                    "oof_top1_auc": round(float(roc_auc_score(yt1_s.astype(np.int32), ot1_s)), 4)
+                    if len(np.unique(yt1_s)) >= 2
+                    else None,
+                }
+            )
 
-        # Fit final regime model on all squads in regime X
-        x_full = _build_anvil_squad_features(
-            anv_lists,
-            esc_lists,
-            champ_map,
-            arch_lookup,
-            static_lookup,
-            static_fb,
-            tel_lookup,
-            tel_fb,
-            clustering.k,
-            mech_indices,
-        )
-        regime_models[str(x_cnt)] = {
-            "squads": n_sq,
-            "top3": _fit_ridge_bundle(x_full, y_t3),
-            "top1": _fit_ridge_bundle(x_full, y_t1),
-            "place": _fit_ridge_bundle(x_full, y_pl),
-            "carrier_sb": _fit_ridge_bundle(x_full, y_sb),
+        # Fit final pooled model on outer-OOF features and store under pooled key (and alias for X=1/2/3)
+        pooled_bundle = {
+            "squads": n_all,
+            "top3": _fit_ridge_bundle(x_full_oof, y_t3),
+            "top1": _fit_ridge_bundle(x_full_oof, y_t1),
+            "place": _fit_ridge_bundle(x_full_oof, y_pl),
+            "carrier_sb": _fit_ridge_bundle(x_full_oof, y_sb),
         }
+        regime_models["pooled"] = pooled_bundle
+        for x_cnt in (1, 2, 3):
+            if int((xcnt_all == x_cnt).sum()) > 0:
+                regime_models[str(x_cnt)] = pooled_bundle
 
     # Build JSON-safe payload
     champions_json: dict[str, dict[str, Any]] = {}
