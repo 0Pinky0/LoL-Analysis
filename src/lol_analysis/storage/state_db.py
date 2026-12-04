@@ -204,6 +204,17 @@ class StateDB:
             row = self._conn.execute("SELECT COUNT(*) AS c FROM crawl_players").fetchone()
         return int(row["c"]) if row else 0
 
+    def clear_players(self, platform: str | None = None) -> int:
+        """Clear cached PUUIDs (needed when switching to a different Riot App API key)."""
+        with self._conn:
+            if platform:
+                cur = self._conn.execute(
+                    "DELETE FROM crawl_players WHERE platform = ?", (platform,)
+                )
+            else:
+                cur = self._conn.execute("DELETE FROM crawl_players")
+            return int(cur.rowcount)
+
     # --- Matches ---
 
     def enqueue_match_ids(

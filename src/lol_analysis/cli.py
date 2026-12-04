@@ -94,7 +94,7 @@ def crawl(
     max_matches: int = typer.Option(50, "--max-matches", "-n", help="Max new Arena matches to fetch this run."),
     seed: list[str] = typer.Option([], "--seed", "-s", help="Seed Riot ID(s) in Name#TAG format (repeatable)."),
     puuid: list[str] = typer.Option([], "--puuid", help="Seed encrypted PUUID(s) (repeatable)."),
-    queue: list[int] = typer.Option([], "--queue", "-q", help="Arena queue ID(s), default from settings (1700)."),
+    queue: list[int] = typer.Option([], "--queue", "-q", help="Arena queue ID(s), default from settings (1750 = 3x6 Arena)."),
     matches_per_player: int | None = typer.Option(None, "--per-player", help="Match IDs to inspect per player."),
     auto_etl: bool = typer.Option(True, "--auto-etl/--no-auto-etl", help="Automatically sync new patches & build Silver/DuckDB views after crawl."),
     config: Path | None = typer.Option(None, "--config", "-c"),
@@ -189,6 +189,18 @@ def build_silver(
     console.print(f"  DuckDB 视图: {', '.join(views)}")
     if exported:
         console.print(f"  已导出 Gold Parquet: {len(exported)} 个文件至 {settings.gold_dir_path}")
+
+
+@app.command("reset-players")
+def reset_players(
+    platform: str | None = typer.Option(None, "--platform", "-p", help="Optional platform to clear (default: all)."),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Clear cached PUUIDs in SQLite (use after switching to a new Riot App API Key)."""
+    settings = _get_settings(config)
+    with StateDB(settings.state_db_path) as state_db:
+        removed = state_db.clear_players(platform=platform.lower() if platform else None)
+    console.print(f"[bold yellow]已清理玩家 PUUID 缓存[/bold yellow]: 移除 {removed} 条记录（已有对局归档不受影响）。")
 
 
 @app.command("status")

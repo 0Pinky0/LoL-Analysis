@@ -39,7 +39,7 @@ def _seed_minimal_dims(settings: Settings, patch: str = "16.23") -> None:
             "attack_range": 150.0,
             "move_speed": 335.0,
         }
-        for i in range(1, 17)
+        for i in range(1, 19)
     ]
     champs.append(
         {
@@ -175,4 +175,43 @@ def test_arena_etl_and_duckdb_gold_views(tmp_path: Path) -> None:
         assert ban_df["match_ban_rate"][0] == 1.0
 
         exported = adb.export_gold_parquets()
-        assert len(exported) == 6
+        assert len(exported) == 7
+
+
+def test_arena_3x6_trio_etl_and_views(tmp_path: Path) -> None:
+    """Verify 3v3v3v3v3v3 (18 players, 6 teams of 3, Top 3 wins) ETL & DuckDB views."""
+    settings = Settings(project_root=tmp_path)
+    settings.ensure_data_dirs()
+    _seed_minimal_dims(settings, patch="16.23")
+
+    db = StateDB(settings.state_db_path)
+    writer = RawShardWriter(settings.raw_dir_path, db)
+    m3x6 = _make_fake_arena_match(
+        "KR_90001",
+        [f"P3_{i}" for i in range(18)],
+        patch="16.23.1",
+        team_size=3,
+        queue_id=1750,
+    )
+    writer.append_batch("kr", "16.23", [m3x6])
+    db.close()
+
+    res = ArenaETL(settings).build_silver()
+    assert res.matches_written == 1
+    assert res.subteams_written == 6
+    assert res.synergy_pairs_written == 18  # 6 squads * C(3, 2) = 18 pairs
+    assert res.participants_written == 18
+
+    with ArenaAnalyticsDB(settings) as adb:
+        views = set(adb.refresh_views())
+        assert "v_arena_comp_stats" in views
+
+        comp_df = adb.query_pl("SELECT * FROM v_arena_comp_stats ORDER BY avg_placement ASC")
+        assert comp_df.height == 6
+        assert comp_df["team_size"][0] == 3
+        assert comp_df["champion_3_zh"][0] == "英雄3"
+        # Top 3 teams win (win_rate=1.0), 4th-6th lose (win_rate=0.0)
+        assert comp_df["win_rate"].to_list() == [1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+
+        pair_df = adb.query_pl("SELECT * FROM v_arena_duo_stats")
+        assert pair_df.height == 18

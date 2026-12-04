@@ -72,24 +72,53 @@ def create_app(
     @app.get("/api/champions")
     def champions(
         patch: str | None = Query(default=None),
+        queue_id: int | None = Query(default=None),
         min_games: int = Query(default=1, ge=1, le=10000),
         search: str = Query(default=""),
         sort: str = Query(default="avg_placement"),
         limit: int = Query(default=200, ge=1, le=300),
     ) -> dict[str, Any]:
         return service.get_champion_stats(
-            patch=patch, min_games=min_games, search=search, sort_by=sort, limit=limit
+            patch=patch,
+            queue_id=queue_id,
+            min_games=min_games,
+            search=search,
+            sort_by=sort,
+            limit=limit,
         )
 
     @app.get("/api/duos")
     def duos(
         patch: str | None = Query(default=None),
+        queue_id: int | None = Query(default=None),
         min_games: int = Query(default=1, ge=1, le=10000),
         search: str = Query(default=""),
         limit: int = Query(default=60, ge=1, le=200),
     ) -> dict[str, Any]:
         return service.get_duo_stats(
-            patch=patch, min_games=min_games, search=search, limit=limit
+            patch=patch,
+            queue_id=queue_id,
+            min_games=min_games,
+            search=search,
+            limit=limit,
+        )
+
+    @app.get("/api/comps")
+    def comps(
+        patch: str | None = Query(default=None),
+        queue_id: int | None = Query(default=None),
+        team_size: int | None = Query(default=None, ge=2, le=4),
+        min_games: int = Query(default=1, ge=1, le=10000),
+        search: str = Query(default=""),
+        limit: int = Query(default=60, ge=1, le=200),
+    ) -> dict[str, Any]:
+        return service.get_comp_stats(
+            patch=patch,
+            queue_id=queue_id,
+            team_size=team_size,
+            min_games=min_games,
+            search=search,
+            limit=limit,
         )
 
     @app.get("/api/codex/augments")

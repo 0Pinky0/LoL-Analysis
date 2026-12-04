@@ -11,10 +11,20 @@ from lol_analysis.storage.raw_store import RawShardWriter, iter_raw_shard
 from lol_analysis.storage.state_db import StateDB
 
 
-def _make_fake_arena_match(match_id: str, puuids: list[str], patch: str = "16.23.634.1234") -> dict[str, Any]:
+def _make_fake_arena_match(
+    match_id: str,
+    puuids: list[str],
+    patch: str = "16.23.634.1234",
+    *,
+    team_size: int = 2,
+    queue_id: int | None = None,
+) -> dict[str, Any]:
+    subteam_count = max(1, len(puuids) // team_size)
+    cutoff = max(1, subteam_count // 2)
+    qid = queue_id if queue_id is not None else (1750 if team_size == 3 else 1700)
     participants = []
     for idx, puuid in enumerate(puuids, start=1):
-        subteam = ((idx - 1) // 2) + 1
+        subteam = ((idx - 1) // team_size) + 1
         participants.append(
             {
                 "participantId": idx,
@@ -23,11 +33,11 @@ def _make_fake_arena_match(match_id: str, puuids: list[str], patch: str = "16.23
                 "riotIdTagline": "KR1",
                 "championId": 100 + idx,
                 "championName": f"Champ{idx}",
-                "teamId": 100 if subteam <= 4 else 200,
+                "teamId": 100 if subteam <= cutoff else 200,
                 "playerSubteamId": subteam,
                 "subteamPlacement": subteam,
                 "placement": subteam,
-                "win": subteam <= 4,
+                "win": subteam <= cutoff,
                 "kills": idx,
                 "deaths": 2,
                 "assists": 3,
@@ -36,20 +46,21 @@ def _make_fake_arena_match(match_id: str, puuids: list[str], patch: str = "16.23
                 "totalHealsOnTeammates": 1500,
                 "totalDamageShieldedOnTeammates": 1200,
                 "goldEarned": 14000,
+                "timePlayed": 1200,
                 "item0": 447101,
                 "item1": 223153,
                 "item2": 3006,
                 "item3": 0,
                 "item4": 0,
                 "item5": 0,
-                "item6": 0,
+                "item6": 3348,
                 "playerAugment1": 93,
                 "playerAugment2": 1205,
-                "playerAugment3": 0,
-                "playerAugment4": 0,
+                "playerAugment3": 93 if team_size == 3 else 0,
+                "playerAugment4": 1205 if team_size == 3 else 0,
                 "playerAugment5": 0,
                 "playerAugment6": 0,
-                "summoner1Id": 4,
+                "summoner1Id": 2201,
                 "summoner2Id": 2202,
             }
         )
@@ -61,12 +72,12 @@ def _make_fake_arena_match(match_id: str, puuids: list[str], patch: str = "16.23
         },
         "info": {
             "gameCreation": 1764800000000,
-            "gameDuration": 950,
+            "gameDuration": 1250,
             "gameMode": "CHERRY",
             "gameVersion": patch,
             "mapId": 30,
             "platformId": "KR",
-            "queueId": 1700,
+            "queueId": qid,
             "endOfGameResult": "GameComplete",
             "participants": participants,
             "teams": [

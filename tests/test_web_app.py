@@ -146,3 +146,48 @@ def test_web_app_live_player_search_with_mock_riot_client(tmp_path: Path) -> Non
         detail = client.get("/api/matches/KR_10001")
         assert detail.status_code == 200
         assert len(detail.json()["subteams"]) == 8
+
+
+def test_web_app_3x6_comps_and_two_teammates(tmp_path: Path) -> None:
+    settings = Settings(project_root=tmp_path)
+    settings.ensure_data_dirs()
+    _seed_minimal_dims(settings, patch="16.23")
+
+    db = StateDB(settings.state_db_path)
+    writer = RawShardWriter(settings.raw_dir_path, db)
+    m3x6 = _make_fake_arena_match(
+        "KR_88001",
+        [f"P3_{i}" for i in range(18)],
+        patch="16.23.1",
+        team_size=3,
+        queue_id=1750,
+    )
+    writer.append_batch("kr", "16.23", [m3x6])
+    db.close()
+    ArenaETL(settings).build_silver()
+
+    app = create_app(settings=settings)
+    with TestClient(app) as client:
+        champs = client.get("/api/champions?patch=16.23&queue_id=1750").json()
+        assert champs["team_size"] == 3
+        assert champs["top_half_cutoff"] == 3
+        assert len(champs["items"]) == 18
+
+        comps = client.get("/api/comps?patch=16.23&queue_id=1750").json()
+        assert len(comps["items"]) == 6
+        assert len(comps["items"][0]["members"]) == 3
+
+        duos = client.get("/api/duos?patch=16.23&queue_id=1750").json()
+        assert len(duos["items"]) == 18
+
+        rev = client.get(
+            "/api/players/search",
+            params={"riot_id": "Player1#KR1", "platform": "kr", "mode": "local"},
+        ).json()
+        assert len(rev["matches"][0]["player"]["teammates"]) == 2
+        assert rev["matches"][0]["team_size"] == 3
+
+        detail = client.get("/api/matches/KR_88001").json()
+        assert detail["participant_count"] == 18
+        assert len(detail["subteams"]) == 6
+        assert len(detail["subteams"][0]["members"]) == 3

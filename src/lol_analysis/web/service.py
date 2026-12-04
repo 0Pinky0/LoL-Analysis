@@ -1,9 +1,12 @@
 """Thread-safe DuckDB + Riot API query service for the Riot-compliant Arena Web Demo.
 
+Supports 3v3v3v3v3v3 Arena (Queue 1750 / 1740: 18 players, 6 teams of 3, Top 3 wins)
+as well as historical 2v2x8 Arena (Queue 1700: 16 players, 8 teams of 2, Top 4 wins).
+
 Strict Riot Games Developer Policy compliance:
-- Champion & duo meta stats are allowed and exposed.
+- Champion, teammate-pair synergy, and full 3-champion squad composition stats are exposed.
 - Single-match personal history (including the augments/items chosen in that specific game)
-  is allowed and exposed for player match review.
+  is exposed for player match review.
 - Augment & Arena-item win rates, average placements, or statistical tier lists are
   STRICTLY EXCLUDED from all public web API responses.
 """
@@ -36,6 +39,13 @@ CDRAGON_PLUGIN_DEFAULT = (
 )
 CDRAGON_GAME_BASE = "https://raw.communitydragon.org/latest/game/"
 
+QUEUE_LABELS: dict[int, str] = {
+    1750: "斗魂竞技场 3×6 (18人6队)",
+    1740: "勇敢斗魂 3×6 (18人6队)",
+    1700: "经典斗魂 2×8 (16人8队)",
+    1710: "斗魂竞技场 (1710)",
+}
+
 SILVER_WEB_TABLES = [
     "dim_champions",
     "dim_items",
@@ -45,6 +55,7 @@ SILVER_WEB_TABLES = [
     "fact_arena_matches",
     "fact_arena_bans",
     "fact_arena_subteams",
+    "fact_arena_synergy_pairs",
     "fact_arena_participants",
 ]
 
@@ -84,6 +95,19 @@ def _read_ddragon_version_for_patch(settings: Settings, patch: str) -> str:
         except Exception:
             pass
     return f"{patch}.1" if "." in patch else "16.23.1"
+
+
+def _parse_int_list_json(raw: Any) -> list[int]:
+    if isinstance(raw, list):
+        return [int(x) for x in raw if str(x).lstrip("-").isdigit() and int(x) > 0]
+    if isinstance(raw, str) and raw.strip():
+        try:
+            arr = json.loads(raw)
+            if isinstance(arr, list):
+                return [int(x) for x in arr if str(x).lstrip("-").isdigit() and int(x) > 0]
+        except Exception:
+            pass
+    return []
 
 
 class _TTLCache:
@@ -276,7 +300,9 @@ class ArenaWebService:
 
     def get_overview(self) -> dict[str, Any]:
         match_patches, static_patches = self._list_patches()
-        default_patch = match_patches[0] if match_patches else (static_patches[0] if static_patches else "")
+        default_patch = (
+            match_patches[0] if match_patches else (static_patches[0] if static_patches else "")
+        )
         dd_ver = _read_ddragon_version_for_patch(self.settings, default_patch or "16.23")
 
         totals = {
@@ -288,6 +314,7 @@ class ArenaWebService:
             "arena_items_cataloged": 0,
         }
         patch_breakdown: list[dict[str, Any]] = []
+        available_queues: list[dict[str, Any]] = []
         sample_players: list[dict[str, Any]] = []
 
         if "fact_arena_matches" in self._views:
@@ -295,17 +322,41 @@ class ArenaWebService:
                 """
                 SELECT
                     patch,
+                    queue_id,
                     platform,
+                    MAX(team_size) AS team_size,
                     COUNT(*) AS total_matches,
                     SUM(CASE WHEN is_valid_match THEN 1 ELSE 0 END) AS valid_matches,
                     ROUND(AVG(game_duration_sec) / 60.0, 1) AS avg_duration_min
                 FROM fact_arena_matches
-                GROUP BY patch, platform
-                ORDER BY patch DESC, total_matches DESC
+                GROUP BY patch, queue_id, platform
+                ORDER BY patch DESC, queue_id DESC, total_matches DESC
                 """
             )
             totals["total_matches"] = sum(int(r["total_matches"]) for r in patch_breakdown)
             totals["valid_matches"] = sum(int(r["valid_matches"]) for r in patch_breakdown)
+
+            q_rows = self._query_dicts(
+                """
+                SELECT
+                    queue_id,
+                    MAX(team_size) AS team_size,
+                    COUNT(*) AS total_matches
+                FROM fact_arena_matches
+                GROUP BY queue_id
+                ORDER BY queue_id DESC
+                """
+            )
+            for qr in q_rows:
+                qid = int(qr["queue_id"])
+                available_queues.append(
+                    {
+                        "queue_id": qid,
+                        "team_size": int(qr["team_size"] or 3),
+                        "label": QUEUE_LABELS.get(qid, f"Queue {qid}"),
+                        "total_matches": int(qr["total_matches"]),
+                    }
+                )
 
         if "fact_arena_participants" in self._views:
             p_cnt = self._query_dicts(
@@ -317,12 +368,13 @@ class ArenaWebService:
                 SELECT
                     riot_id,
                     platform,
+                    MAX(team_size) AS team_size,
                     COUNT(*) AS games,
                     ROUND(AVG(placement), 2) AS avg_placement
                 FROM fact_arena_participants
                 WHERE riot_id LIKE '%#%'
                 GROUP BY riot_id, platform
-                ORDER BY games DESC, avg_placement ASC
+                ORDER BY MAX(team_size) DESC, games DESC, avg_placement ASC
                 LIMIT 8
                 """
             )
@@ -346,11 +398,14 @@ class ArenaWebService:
             )
             totals["arena_items_cataloged"] = int(r[0]["cnt"]) if r else 0
 
+        default_queue_id = available_queues[0]["queue_id"] if available_queues else 1750
         return {
             "app_name": self.settings.web.app_name,
             "default_patch": default_patch,
+            "default_queue_id": default_queue_id,
             "match_patches": match_patches,
             "static_patches": static_patches,
+            "available_queues": available_queues,
             "ddragon_version": dd_ver,
             "platforms": sorted(PLATFORM_TO_REGIONAL.keys()),
             "riot_api_configured": self.settings.try_load_api_key() is not None,
@@ -363,32 +418,60 @@ class ArenaWebService:
         self,
         *,
         patch: str | None = None,
+        queue_id: int | None = None,
         min_games: int = 1,
         search: str = "",
         sort_by: str = "avg_placement",
         limit: int = 200,
     ) -> dict[str, Any]:
         if not {"fact_arena_matches", "fact_arena_participants"}.issubset(self._views):
-            return {"patch": patch or "", "total_matches": 0, "items": []}
+            return {"patch": patch or "", "queue_id": queue_id, "team_size": 3, "total_matches": 0, "items": []}
 
         match_patches, _ = self._list_patches()
         selected_patch = patch or (match_patches[0] if match_patches else "")
         dd_ver = _read_ddragon_version_for_patch(self.settings, selected_patch or "16.23")
 
-        where_patch = "AND p.patch = ?" if selected_patch else ""
-        params: list[Any] = [selected_patch] if selected_patch else []
+        m_clauses = ["is_valid_match = TRUE"]
+        m_params: list[Any] = []
+        if selected_patch:
+            m_clauses.append("patch = ?")
+            m_params.append(selected_patch)
+        if queue_id is not None:
+            m_clauses.append("queue_id = ?")
+            m_params.append(queue_id)
 
-        total_m_rows = self._query_dicts(
-            f"SELECT COUNT(*) AS cnt FROM fact_arena_matches WHERE is_valid_match = TRUE {'AND patch = ?' if selected_patch else ''}",
-            params,
+        meta_rows = self._query_dicts(
+            f"SELECT COUNT(*) AS cnt, COALESCE(MAX(team_size), 3) AS team_size, COALESCE(MAX(top_half_cutoff), 3) AS cutoff FROM fact_arena_matches WHERE {' AND '.join(m_clauses)}",
+            m_params,
         )
-        total_matches = int(total_m_rows[0]["cnt"]) if total_m_rows else 0
+        total_matches = int(meta_rows[0]["cnt"]) if meta_rows else 0
+        team_size = int(meta_rows[0]["team_size"]) if meta_rows else 3
+        top_half_cutoff = int(meta_rows[0]["cutoff"]) if meta_rows else 3
+
+        p_clauses = ["m.is_valid_match = TRUE", "p.placement > 0"]
+        p_params: list[Any] = []
+        if selected_patch:
+            p_clauses.append("p.patch = ?")
+            p_params.append(selected_patch)
+        if queue_id is not None:
+            p_clauses.append("p.queue_id = ?")
+            p_params.append(queue_id)
 
         champ_join = (
             "LEFT JOIN dim_champions dc ON p.patch = dc.patch AND p.champion_id = dc.champion_id"
             if "dim_champions" in self._views
             else ""
         )
+
+        b_clauses = ["m.is_valid_match = TRUE"]
+        b_params: list[Any] = []
+        if selected_patch:
+            b_clauses.append("b.patch = ?")
+            b_params.append(selected_patch)
+        if queue_id is not None:
+            b_clauses.append("b.queue_id = ?")
+            b_params.append(queue_id)
+
         ban_cte = (
             f"""
             ban_agg AS (
@@ -398,28 +481,42 @@ class ArenaWebService:
                     COUNT(*) AS ban_votes
                 FROM fact_arena_bans b
                 INNER JOIN fact_arena_matches m ON b.match_id = m.match_id
-                WHERE m.is_valid_match = TRUE {'AND b.patch = ?' if selected_patch else ''}
+                WHERE {' AND '.join(b_clauses)}
                 GROUP BY b.champion_id
             ),
             """
             if "fact_arena_bans" in self._views
             else "ban_agg AS (SELECT CAST(NULL AS INTEGER) AS champion_id, 0 AS matches_banned, 0 AS ban_votes WHERE FALSE),"
         )
-        sql_params = ([selected_patch] if (selected_patch and "fact_arena_bans" in self._views) else []) + params
+        sql_params = (b_params if "fact_arena_bans" in self._views else []) + p_params
 
         sort_map = {
             "avg_placement": "avg_placement ASC, games DESC",
+            "win_rate": "win_rate DESC, games DESC",
+            "top4_rate": "win_rate DESC, games DESC",
             "top1_rate": "top1_rate DESC, games DESC",
-            "top4_rate": "top4_rate DESC, games DESC",
             "games": "games DESC, avg_placement ASC",
             "ban_rate": "ban_rate DESC, games DESC",
             "avg_damage": "avg_damage DESC, games DESC",
+            "avg_dpm": "avg_dpm DESC, games DESC",
         }
         order_clause = sort_map.get(sort_by, sort_map["avg_placement"])
 
-        name_zh_expr = "COALESCE(dc.name_zh, p.champion_name)" if "dim_champions" in self._views else "p.champion_name"
-        name_en_expr = "COALESCE(dc.name_en, p.champion_name)" if "dim_champions" in self._views else "p.champion_name"
-        key_expr = "COALESCE(dc.champion_key, p.champion_name)" if "dim_champions" in self._views else "p.champion_name"
+        name_zh_expr = (
+            "COALESCE(dc.name_zh, p.champion_name)"
+            if "dim_champions" in self._views
+            else "p.champion_name"
+        )
+        name_en_expr = (
+            "COALESCE(dc.name_en, p.champion_name)"
+            if "dim_champions" in self._views
+            else "p.champion_name"
+        )
+        key_expr = (
+            "COALESCE(dc.champion_key, p.champion_name)"
+            if "dim_champions" in self._views
+            else "p.champion_name"
+        )
 
         rows = self._query_dicts(
             f"""
@@ -433,15 +530,18 @@ class ArenaWebService:
                     COUNT(*) AS games,
                     ROUND(AVG(p.placement), 2) AS avg_placement,
                     ROUND(AVG(CASE WHEN p.is_top1 THEN 1.0 ELSE 0.0 END), 4) AS top1_rate,
+                    ROUND(AVG(CASE WHEN p.is_top_half THEN 1.0 ELSE 0.0 END), 4) AS win_rate,
                     ROUND(AVG(CASE WHEN p.is_top4 THEN 1.0 ELSE 0.0 END), 4) AS top4_rate,
                     ROUND(AVG(p.kills), 1) AS avg_kills,
                     ROUND(AVG(p.deaths), 1) AS avg_deaths,
                     ROUND(AVG(p.assists), 1) AS avg_assists,
-                    ROUND(AVG(p.damage_to_champions), 0) AS avg_damage
+                    ROUND(AVG(p.damage_to_champions), 0) AS avg_damage,
+                    ROUND(AVG(p.damage_to_champions * 60.0 / NULLIF(p.time_played_sec, 0)), 0) AS avg_dpm,
+                    ROUND(AVG(p.heals_on_teammates + p.shielded_on_teammates), 0) AS avg_heal_shield
                 FROM fact_arena_participants p
                 INNER JOIN fact_arena_matches m ON p.match_id = m.match_id
                 {champ_join}
-                WHERE m.is_valid_match = TRUE AND p.placement > 0 {where_patch}
+                WHERE {' AND '.join(p_clauses)}
                 GROUP BY p.champion_id
             )
             SELECT
@@ -466,26 +566,47 @@ class ArenaWebService:
             r["icon_url"] = build_champion_icon_url(dd_ver, str(r["champion_key"]))
             items.append(r)
 
-        return {"patch": selected_patch, "total_matches": total_matches, "items": items}
+        return {
+            "patch": selected_patch,
+            "queue_id": queue_id,
+            "team_size": team_size,
+            "top_half_cutoff": top_half_cutoff,
+            "total_matches": total_matches,
+            "items": items,
+        }
 
     def get_duo_stats(
         self,
         *,
         patch: str | None = None,
+        queue_id: int | None = None,
         min_games: int = 1,
         search: str = "",
         limit: int = 60,
     ) -> dict[str, Any]:
-        if not {"fact_arena_matches", "fact_arena_subteams"}.issubset(self._views):
-            return {"patch": patch or "", "items": []}
+        """Teammate 2-champion synergy cores (exploded from 3-man squads in 3x6, or duos in 2x8)."""
+        source_tbl = (
+            "fact_arena_synergy_pairs"
+            if "fact_arena_synergy_pairs" in self._views
+            else "fact_arena_subteams"
+        )
+        if not {"fact_arena_matches", source_tbl}.issubset(self._views):
+            return {"patch": patch or "", "queue_id": queue_id, "items": []}
 
         match_patches, _ = self._list_patches()
         selected_patch = patch or (match_patches[0] if match_patches else "")
         dd_ver = _read_ddragon_version_for_patch(self.settings, selected_patch or "16.23")
 
-        where_patch = "AND s.patch = ?" if selected_patch else ""
-        params: list[Any] = [selected_patch] if selected_patch else []
+        clauses = ["m.is_valid_match = TRUE", "s.placement > 0"]
+        params: list[Any] = []
+        if selected_patch:
+            clauses.append("s.patch = ?")
+            params.append(selected_patch)
+        if queue_id is not None:
+            clauses.append("s.queue_id = ?")
+            params.append(queue_id)
 
+        key_col = "pair_key" if source_tbl == "fact_arena_synergy_pairs" else "duo_key"
         has_dim = "dim_champions" in self._views
         duo_join = (
             """
@@ -498,9 +619,10 @@ class ArenaWebService:
         rows = self._query_dicts(
             f"""
             SELECT
-                s.duo_key,
+                s.{key_col} AS pair_key,
                 s.champion_id_1,
                 s.champion_id_2,
+                MAX(s.team_size) AS team_size,
                 ANY_VALUE({'COALESCE(dc1.champion_key, \'\')' if has_dim else '\'\''}) AS key_1,
                 ANY_VALUE({'COALESCE(dc2.champion_key, \'\')' if has_dim else '\'\''}) AS key_2,
                 ANY_VALUE({'COALESCE(dc1.name_zh, CAST(s.champion_id_1 AS VARCHAR))' if has_dim else 'CAST(s.champion_id_1 AS VARCHAR)'}) AS champ_1_zh,
@@ -510,13 +632,14 @@ class ArenaWebService:
                 COUNT(*) AS games,
                 ROUND(AVG(s.placement), 2) AS avg_placement,
                 ROUND(AVG(CASE WHEN s.is_top1 THEN 1.0 ELSE 0.0 END), 4) AS top1_rate,
+                ROUND(AVG(CASE WHEN s.is_top_half THEN 1.0 ELSE 0.0 END), 4) AS win_rate,
                 ROUND(AVG(CASE WHEN s.is_top4 THEN 1.0 ELSE 0.0 END), 4) AS top4_rate,
                 ROUND(AVG(s.team_damage_to_champions), 0) AS avg_team_damage
-            FROM fact_arena_subteams s
+            FROM {source_tbl} s
             INNER JOIN fact_arena_matches m ON s.match_id = m.match_id
             {duo_join}
-            WHERE m.is_valid_match = TRUE AND s.placement > 0 {where_patch}
-            GROUP BY s.duo_key, s.champion_id_1, s.champion_id_2
+            WHERE {' AND '.join(clauses)}
+            GROUP BY s.{key_col}, s.champion_id_1, s.champion_id_2
             HAVING COUNT(*) >= ?
             ORDER BY games DESC, avg_placement ASC
             LIMIT ?
@@ -527,14 +650,134 @@ class ArenaWebService:
         q = search.strip().lower()
         items: list[dict[str, Any]] = []
         for r in rows:
-            haystack = f"{r['champ_1_zh']} {r['champ_2_zh']} {r['champ_1_en']} {r['champ_2_en']}".lower()
+            haystack = (
+                f"{r['champ_1_zh']} {r['champ_2_zh']} {r['champ_1_en']} {r['champ_2_en']}".lower()
+            )
             if q and q not in haystack:
                 continue
             r["icon_1_url"] = build_champion_icon_url(dd_ver, str(r["key_1"]))
             r["icon_2_url"] = build_champion_icon_url(dd_ver, str(r["key_2"]))
             items.append(r)
 
-        return {"patch": selected_patch, "items": items}
+        return {"patch": selected_patch, "queue_id": queue_id, "items": items}
+
+    def get_comp_stats(
+        self,
+        *,
+        patch: str | None = None,
+        queue_id: int | None = None,
+        team_size: int | None = None,
+        min_games: int = 1,
+        search: str = "",
+        limit: int = 60,
+    ) -> dict[str, Any]:
+        """Full 3-champion squad (or legacy 2-champion duo) team composition stats."""
+        if not {"fact_arena_matches", "fact_arena_subteams"}.issubset(self._views):
+            return {"patch": patch or "", "queue_id": queue_id, "items": []}
+
+        match_patches, _ = self._list_patches()
+        selected_patch = patch or (match_patches[0] if match_patches else "")
+        dd_ver = _read_ddragon_version_for_patch(self.settings, selected_patch or "16.23")
+
+        clauses = ["m.is_valid_match = TRUE", "s.placement > 0"]
+        params: list[Any] = []
+        if selected_patch:
+            clauses.append("s.patch = ?")
+            params.append(selected_patch)
+        if queue_id is not None:
+            clauses.append("s.queue_id = ?")
+            params.append(queue_id)
+        if team_size is not None:
+            clauses.append("s.team_size = ?")
+            params.append(team_size)
+
+        has_dim = "dim_champions" in self._views
+        comp_join = (
+            """
+            LEFT JOIN dim_champions dc1 ON s.patch = dc1.patch AND s.champion_id_1 = dc1.champion_id
+            LEFT JOIN dim_champions dc2 ON s.patch = dc2.patch AND s.champion_id_2 = dc2.champion_id
+            LEFT JOIN dim_champions dc3 ON s.patch = dc3.patch AND s.champion_id_3 = dc3.champion_id
+            """
+            if has_dim
+            else ""
+        )
+        rows = self._query_dicts(
+            f"""
+            SELECT
+                s.comp_key,
+                s.team_size,
+                s.champion_id_1,
+                s.champion_id_2,
+                s.champion_id_3,
+                ANY_VALUE({'COALESCE(dc1.champion_key, \'\')' if has_dim else '\'\''}) AS key_1,
+                ANY_VALUE({'COALESCE(dc2.champion_key, \'\')' if has_dim else '\'\''}) AS key_2,
+                ANY_VALUE({'COALESCE(dc3.champion_key, \'\')' if has_dim else '\'\''}) AS key_3,
+                ANY_VALUE({'COALESCE(dc1.name_zh, CAST(s.champion_id_1 AS VARCHAR))' if has_dim else 'CAST(s.champion_id_1 AS VARCHAR)'}) AS champ_1_zh,
+                ANY_VALUE({'COALESCE(dc2.name_zh, CAST(s.champion_id_2 AS VARCHAR))' if has_dim else 'CAST(s.champion_id_2 AS VARCHAR)'}) AS champ_2_zh,
+                ANY_VALUE({'CASE WHEN s.champion_id_3 > 0 THEN COALESCE(dc3.name_zh, CAST(s.champion_id_3 AS VARCHAR)) ELSE \'\' END' if has_dim else 'CASE WHEN s.champion_id_3 > 0 THEN CAST(s.champion_id_3 AS VARCHAR) ELSE \'\' END'}) AS champ_3_zh,
+                ANY_VALUE({'COALESCE(dc1.name_en, \'\')' if has_dim else '\'\''}) AS champ_1_en,
+                ANY_VALUE({'COALESCE(dc2.name_en, \'\')' if has_dim else '\'\''}) AS champ_2_en,
+                ANY_VALUE({'COALESCE(dc3.name_en, \'\')' if has_dim else '\'\''}) AS champ_3_en,
+                COUNT(*) AS games,
+                ROUND(AVG(s.placement), 2) AS avg_placement,
+                ROUND(AVG(CASE WHEN s.is_top1 THEN 1.0 ELSE 0.0 END), 4) AS top1_rate,
+                ROUND(AVG(CASE WHEN s.is_top_half THEN 1.0 ELSE 0.0 END), 4) AS win_rate,
+                ROUND(AVG(s.team_damage_to_champions), 0) AS avg_team_damage
+            FROM fact_arena_subteams s
+            INNER JOIN fact_arena_matches m ON s.match_id = m.match_id
+            {comp_join}
+            WHERE {' AND '.join(clauses)}
+            GROUP BY s.comp_key, s.team_size, s.champion_id_1, s.champion_id_2, s.champion_id_3
+            HAVING COUNT(*) >= ?
+            ORDER BY games DESC, avg_placement ASC
+            LIMIT ?
+            """,
+            [*params, max(1, min_games), max(1, min(limit, 200))],
+        )
+
+        q = search.strip().lower()
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            haystack = (
+                f"{r['champ_1_zh']} {r['champ_2_zh']} {r['champ_3_zh']} "
+                f"{r['champ_1_en']} {r['champ_2_en']} {r['champ_3_en']}"
+            ).lower()
+            if q and q not in haystack:
+                continue
+            members = [
+                {
+                    "champion_id": int(r["champion_id_1"]),
+                    "name_zh": r["champ_1_zh"],
+                    "icon_url": build_champion_icon_url(dd_ver, str(r["key_1"])),
+                },
+                {
+                    "champion_id": int(r["champion_id_2"]),
+                    "name_zh": r["champ_2_zh"],
+                    "icon_url": build_champion_icon_url(dd_ver, str(r["key_2"])),
+                },
+            ]
+            if int(r["champion_id_3"] or 0) > 0:
+                members.append(
+                    {
+                        "champion_id": int(r["champion_id_3"]),
+                        "name_zh": r["champ_3_zh"],
+                        "icon_url": build_champion_icon_url(dd_ver, str(r["key_3"])),
+                    }
+                )
+            items.append(
+                {
+                    "comp_key": r["comp_key"],
+                    "team_size": int(r["team_size"]),
+                    "members": members,
+                    "games": int(r["games"]),
+                    "avg_placement": float(r["avg_placement"]),
+                    "top1_rate": float(r["top1_rate"]),
+                    "win_rate": float(r["win_rate"]),
+                    "avg_team_damage": float(r["avg_team_damage"] or 0),
+                }
+            )
+
+        return {"patch": selected_patch, "queue_id": queue_id, "items": items}
 
     def get_codex_augments(
         self,
@@ -678,8 +921,23 @@ class ArenaWebService:
     ) -> dict[str, Any]:
         cid = int(p["champion_id"])
         c_info = champs.get(cid, {})
-        partner_cid = int(p.get("partner_champion_id") or 0)
-        partner_info = champs.get(partner_cid, {})
+
+        mate_cids = _parse_int_list_json(p.get("teammate_champion_ids_json"))
+        if not mate_cids:
+            fallback_pid = int(p.get("partner_champion_id") or 0)
+            if fallback_pid > 0:
+                mate_cids = [fallback_pid]
+
+        teammates = []
+        for mcid in mate_cids:
+            m_info = champs.get(mcid, {})
+            teammates.append(
+                {
+                    "champion_id": mcid,
+                    "name_zh": m_info.get("name_zh") or str(mcid),
+                    "icon_url": m_info.get("icon_url", ""),
+                }
+            )
 
         aug_list = []
         for slot in range(1, 7):
@@ -701,7 +959,7 @@ class ArenaWebService:
             )
 
         item_list = []
-        for slot in range(6):  # exclude trinket slot 6
+        for slot in range(6):
             iid = int(p.get(f"item_{slot}") or 0)
             if iid <= 0:
                 continue
@@ -719,6 +977,14 @@ class ArenaWebService:
                 }
             )
 
+        team_size = int(p.get("team_size") or (len(teammates) + 1) or 3)
+        placement = int(p.get("placement") or 0)
+        is_top_half = bool(
+            p.get("is_top_half")
+            if p.get("is_top_half") is not None
+            else (1 <= placement <= (3 if team_size == 3 else 4))
+        )
+
         return {
             "participant_id": int(p["participant_id"]),
             "riot_id": p.get("riot_id") or "Unknown",
@@ -726,12 +992,13 @@ class ArenaWebService:
             "champion_name_zh": c_info.get("name_zh") or p.get("champion_name") or str(cid),
             "champion_icon_url": c_info.get("icon_url")
             or build_champion_icon_url(dd_ver, str(p.get("champion_name", ""))),
-            "partner_champion_id": partner_cid,
-            "partner_name_zh": partner_info.get("name_zh") or (str(partner_cid) if partner_cid else ""),
-            "partner_icon_url": partner_info.get("icon_url", ""),
+            "team_size": team_size,
+            "teammates": teammates,
+            "partner_name_zh": " + ".join(t["name_zh"] for t in teammates),
             "subteam_id": int(p.get("subteam_id") or 0),
-            "placement": int(p.get("placement") or 0),
+            "placement": placement,
             "is_top1": bool(p.get("is_top1")),
+            "is_top_half": is_top_half,
             "is_top4": bool(p.get("is_top4")),
             "kills": int(p.get("kills") or 0),
             "deaths": int(p.get("deaths") or 0),
@@ -757,9 +1024,11 @@ class ArenaWebService:
     ) -> dict[str, Any]:
         total = len(matches)
         valid_placements = [m["player"]["placement"] for m in matches if m["player"]["placement"] > 0]
-        avg_place = round(sum(valid_placements) / len(valid_placements), 2) if valid_placements else 0.0
+        avg_place = (
+            round(sum(valid_placements) / len(valid_placements), 2) if valid_placements else 0.0
+        )
         top1 = sum(1 for m in matches if m["player"]["is_top1"])
-        top4 = sum(1 for m in matches if m["player"]["is_top4"])
+        wins = sum(1 for m in matches if m["player"]["is_top_half"])
 
         champ_counts: dict[str, dict[str, Any]] = {}
         for m in matches:
@@ -802,8 +1071,10 @@ class ArenaWebService:
                 "games": total,
                 "avg_placement": avg_place,
                 "top1_count": top1,
-                "top4_count": top4,
-                "top4_rate": round(top4 / total, 4) if total else 0.0,
+                "win_count": wins,
+                "win_rate": round(wins / total, 4) if total else 0.0,
+                "top4_count": wins,
+                "top4_rate": round(wins / total, 4) if total else 0.0,
                 "recent_champions": recent_champions,
             },
             "matches": matches,
@@ -819,7 +1090,9 @@ class ArenaWebService:
                 p.*,
                 m.game_duration_sec,
                 m.game_start_utc,
-                m.participant_count
+                m.participant_count,
+                m.subteam_count,
+                m.top_half_cutoff
             FROM fact_arena_participants p
             INNER JOIN fact_arena_matches m ON p.match_id = m.match_id
             WHERE LOWER(p.riot_id) = LOWER(?)
@@ -843,14 +1116,19 @@ class ArenaWebService:
                 lookup_cache[patch] = self._load_static_lookups(patch)
             dd_ver, champs, augs, items = lookup_cache[patch]
             enriched = self._enrich_participant(r, champs, augs, items, dd_ver)
+            qid = int(r["queue_id"] or 1750)
             match_cards.append(
                 {
                     "match_id": r["match_id"],
                     "patch": patch,
-                    "queue_id": int(r["queue_id"] or 1700),
+                    "queue_id": qid,
+                    "queue_label": QUEUE_LABELS.get(qid, f"Queue {qid}"),
                     "game_duration_sec": int(r["game_duration_sec"] or 0),
                     "game_start_utc": r["game_start_utc"] or "",
-                    "participant_count": int(r["participant_count"] or 16),
+                    "participant_count": int(r["participant_count"] or 18),
+                    "subteam_count": int(r.get("subteam_count") or 6),
+                    "team_size": enriched["team_size"],
+                    "top_half_cutoff": int(r.get("top_half_cutoff") or 3),
                     "player": enriched,
                 }
             )
@@ -878,14 +1156,20 @@ class ArenaWebService:
         for ep in enriched_players:
             by_subteam[ep["subteam_id"]].append(ep)
 
+        subteam_count = int(match_row.get("subteam_count") or len(by_subteam) or 6)
+        team_size = int(match_row.get("team_size") or 3)
+        top_half_cutoff = int(match_row.get("top_half_cutoff") or max(1, subteam_count // 2))
+
         subteams = []
         for st_id, members in by_subteam.items():
             place = members[0]["placement"] if members else 99
             subteams.append(
                 {
                     "subteam_id": st_id,
+                    "team_size": len(members),
                     "placement": place,
                     "is_top1": place == 1,
+                    "is_top_half": 1 <= place <= top_half_cutoff,
                     "is_top4": 1 <= place <= 4,
                     "members": members,
                 }
@@ -904,14 +1188,19 @@ class ArenaWebService:
                 }
             )
 
+        qid = int(match_row["queue_id"] or 1750)
         return {
             "match_id": match_row["match_id"],
             "platform": match_row["platform"],
             "patch": patch,
-            "queue_id": int(match_row["queue_id"] or 1700),
+            "queue_id": qid,
+            "queue_label": QUEUE_LABELS.get(qid, f"Queue {qid}"),
             "game_duration_sec": int(match_row["game_duration_sec"] or 0),
             "game_start_utc": match_row.get("game_start_utc", ""),
             "participant_count": int(match_row.get("participant_count") or len(enriched_players)),
+            "subteam_count": subteam_count,
+            "team_size": team_size,
+            "top_half_cutoff": top_half_cutoff,
             "bans": bans,
             "subteams": subteams,
         }
@@ -928,14 +1217,18 @@ class ArenaWebService:
             raise ValueError("请输入完整 Riot ID（格式：玩家名#标签，例如 Faker#KR1）")
 
         plat = platform.strip().lower()
-        platform_to_regional(plat)  # validates platform
+        platform_to_regional(plat)
 
         if mode == "local":
             local = self._search_player_local(cleaned, plat)
             if local:
                 return local
             return self._summarize_player_matches(
-                cleaned, plat, source="local_cache", matches=[], notice="本地索引库中暂未收录该玩家的斗魂对局。"
+                cleaned,
+                plat,
+                source="local_cache",
+                matches=[],
+                notice="本地索引库中暂未收录该玩家的斗魂对局。",
             )
 
         cache_key = f"{plat}:{cleaned.lower()}"
@@ -971,23 +1264,36 @@ class ArenaWebService:
                 if not puuid:
                     raise RiotNotFoundError(404, "PUUID missing", "account-v1")
 
-                mids = client.get_match_ids_by_puuid(
-                    plat,
-                    puuid,
-                    queue=self.settings.arena.queue_ids[0],
-                    start=0,
-                    count=self.settings.web.live_player_match_limit,
+                # Check primary 3x6 Arena queues first, falling back to Bravery 3x6 / legacy 2x8
+                candidate_queues = list(
+                    dict.fromkeys(
+                        [
+                            *self.settings.arena.queue_ids,
+                            *self.settings.arena.review_fallback_queue_ids,
+                        ]
+                    )
                 )
+                mids: list[str] = []
+                for qid in candidate_queues:
+                    found = client.get_match_ids_by_puuid(
+                        plat,
+                        puuid,
+                        queue=qid,
+                        start=0,
+                        count=self.settings.web.live_player_match_limit,
+                    )
+                    if found:
+                        mids = found
+                        break
 
                 match_cards: list[dict[str, Any]] = []
                 lookup_cache: dict[str, tuple[Any, ...]] = {}
 
                 for mid in mids:
                     cached_detail = self._live_match_cache.get(mid)
-                    payload = None
                     if cached_detail is None:
                         payload = client.get_match(plat, mid)
-                        m_row, b_rows, _, p_rows, _, _ = parse_arena_match(
+                        m_row, b_rows, _, _, p_rows, _, _ = parse_arena_match(
                             payload,
                             min_valid_duration=self.settings.arena.min_valid_duration_seconds,
                         )
@@ -1005,14 +1311,19 @@ class ArenaWebService:
                     if target_p is None:
                         continue
                     enriched = self._enrich_participant(target_p, champs, augs, items, dd_ver)
+                    qid = int(m_row["queue_id"] or 1750)
                     match_cards.append(
                         {
                             "match_id": mid,
                             "patch": patch,
-                            "queue_id": int(m_row["queue_id"] or 1700),
+                            "queue_id": qid,
+                            "queue_label": QUEUE_LABELS.get(qid, f"Queue {qid}"),
                             "game_duration_sec": int(m_row["game_duration_sec"] or 0),
                             "game_start_utc": m_row.get("game_start_utc", ""),
-                            "participant_count": int(m_row.get("participant_count") or 16),
+                            "participant_count": int(m_row.get("participant_count") or 18),
+                            "subteam_count": int(m_row.get("subteam_count") or 6),
+                            "team_size": enriched["team_size"],
+                            "top_half_cutoff": int(m_row.get("top_half_cutoff") or 3),
                             "player": enriched,
                         }
                     )
@@ -1022,7 +1333,9 @@ class ArenaWebService:
                 plat,
                 source="riot_live",
                 matches=match_cards,
-                notice="" if match_cards else "该玩家在该大区近期没有斗魂竞技场（Queue 1700）对局记录。",
+                notice=""
+                if match_cards
+                else "该玩家在该大区近期没有斗魂竞技场（3×6 / 2×8）对局记录。",
             )
             self._player_cache.set(cache_key, result)
             return result
@@ -1042,14 +1355,14 @@ class ArenaWebService:
             logger.warning("Live Riot API lookup failed for %s: %s", cleaned, exc)
             local = self._search_player_local(cleaned, plat)
             if local:
-                local["notice"] = "实时 API 暂不可用（Key 过期或限流），已自动回退展示本地索引库记录。"
+                local["notice"] = "实时 API 暂不可用，已自动回退展示本地索引库记录。"
                 return local
             return self._summarize_player_matches(
                 cleaned,
                 plat,
                 source="fallback",
                 matches=[],
-                notice="实时 Riot API 暂不可用（请检查服务器上的 API Key 是否已刷新），且本地库无此玩家记录。",
+                notice="实时 Riot API 暂不可用，且本地库无此玩家记录。",
             )
 
     def get_match_detail(self, match_id: str) -> dict[str, Any] | None:

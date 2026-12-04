@@ -19,6 +19,7 @@ SILVER_TABLES = [
     "fact_arena_matches",
     "fact_arena_bans",
     "fact_arena_subteams",
+    "fact_arena_synergy_pairs",
     "fact_arena_participants",
     "fact_arena_participant_augments",
     "fact_arena_participant_items",
@@ -64,7 +65,6 @@ class ArenaAnalyticsDB:
             )
             registered.append(table_name)
 
-        # Register Gold analytical views when prerequisite facts & dims exist
         has = set(registered)
 
         if {"fact_arena_matches", "fact_arena_participants"}.issubset(has):
@@ -74,36 +74,42 @@ class ArenaAnalyticsDB:
                 else ""
             )
             champ_name_expr = (
-                "COALESCE(dc.name_zh, p.champion_name)" if "dim_champions" in has else "p.champion_name"
+                "COALESCE(dc.name_zh, p.champion_name)"
+                if "dim_champions" in has
+                else "p.champion_name"
             )
             self._conn.execute(
                 f"""
                 CREATE OR REPLACE VIEW v_arena_champion_stats AS
                 SELECT
                     p.patch,
+                    p.queue_id,
+                    p.team_size,
                     p.champion_id,
                     ANY_VALUE({champ_name_expr}) AS champion_name_zh,
                     COUNT(*) AS games,
                     ROUND(AVG(p.placement), 2) AS avg_placement,
                     ROUND(AVG(CASE WHEN p.is_top1 THEN 1.0 ELSE 0.0 END), 4) AS top1_rate,
                     ROUND(AVG(CASE WHEN p.is_top2 THEN 1.0 ELSE 0.0 END), 4) AS top2_rate,
+                    ROUND(AVG(CASE WHEN p.is_top_half THEN 1.0 ELSE 0.0 END), 4) AS win_rate,
                     ROUND(AVG(CASE WHEN p.is_top4 THEN 1.0 ELSE 0.0 END), 4) AS top4_rate,
                     ROUND(AVG(p.kills), 2) AS avg_kills,
                     ROUND(AVG(p.deaths), 2) AS avg_deaths,
                     ROUND(AVG(p.assists), 2) AS avg_assists,
                     ROUND(AVG(p.damage_to_champions), 0) AS avg_damage,
+                    ROUND(AVG(p.damage_to_champions * 60.0 / NULLIF(p.time_played_sec, 0)), 0) AS avg_dpm,
                     ROUND(AVG(p.damage_taken), 0) AS avg_damage_taken
                 FROM fact_arena_participants p
                 INNER JOIN fact_arena_matches m ON p.match_id = m.match_id
                 {champ_join}
                 WHERE m.is_valid_match = TRUE AND p.placement > 0
-                GROUP BY p.patch, p.champion_id
+                GROUP BY p.patch, p.queue_id, p.team_size, p.champion_id
                 """
             )
             registered.append("v_arena_champion_stats")
 
-        if {"fact_arena_matches", "fact_arena_subteams"}.issubset(has):
-            duo_join = (
+        if {"fact_arena_matches", "fact_arena_synergy_pairs"}.issubset(has):
+            pair_join = (
                 """
                 LEFT JOIN dim_champions dc1 ON s.patch = dc1.patch AND s.champion_id_1 = dc1.champion_id
                 LEFT JOIN dim_champions dc2 ON s.patch = dc2.patch AND s.champion_id_2 = dc2.champion_id
@@ -111,14 +117,24 @@ class ArenaAnalyticsDB:
                 if "dim_champions" in has
                 else ""
             )
-            c1_expr = "COALESCE(dc1.name_zh, CAST(s.champion_id_1 AS VARCHAR))" if "dim_champions" in has else "CAST(s.champion_id_1 AS VARCHAR)"
-            c2_expr = "COALESCE(dc2.name_zh, CAST(s.champion_id_2 AS VARCHAR))" if "dim_champions" in has else "CAST(s.champion_id_2 AS VARCHAR)"
+            c1_expr = (
+                "COALESCE(dc1.name_zh, CAST(s.champion_id_1 AS VARCHAR))"
+                if "dim_champions" in has
+                else "CAST(s.champion_id_1 AS VARCHAR)"
+            )
+            c2_expr = (
+                "COALESCE(dc2.name_zh, CAST(s.champion_id_2 AS VARCHAR))"
+                if "dim_champions" in has
+                else "CAST(s.champion_id_2 AS VARCHAR)"
+            )
             self._conn.execute(
                 f"""
                 CREATE OR REPLACE VIEW v_arena_duo_stats AS
                 SELECT
                     s.patch,
-                    s.duo_key,
+                    s.queue_id,
+                    s.team_size,
+                    s.pair_key AS duo_key,
                     s.champion_id_1,
                     s.champion_id_2,
                     ANY_VALUE({c1_expr}) AS champion_1_zh,
@@ -126,16 +142,71 @@ class ArenaAnalyticsDB:
                     COUNT(*) AS games,
                     ROUND(AVG(s.placement), 2) AS avg_placement,
                     ROUND(AVG(CASE WHEN s.is_top1 THEN 1.0 ELSE 0.0 END), 4) AS top1_rate,
+                    ROUND(AVG(CASE WHEN s.is_top_half THEN 1.0 ELSE 0.0 END), 4) AS win_rate,
                     ROUND(AVG(CASE WHEN s.is_top4 THEN 1.0 ELSE 0.0 END), 4) AS top4_rate,
+                    ROUND(AVG(s.pair_damage_to_champions), 0) AS avg_pair_damage,
                     ROUND(AVG(s.team_damage_to_champions), 0) AS avg_team_damage
-                FROM fact_arena_subteams s
+                FROM fact_arena_synergy_pairs s
                 INNER JOIN fact_arena_matches m ON s.match_id = m.match_id
-                {duo_join}
+                {pair_join}
                 WHERE m.is_valid_match = TRUE AND s.placement > 0
-                GROUP BY s.patch, s.duo_key, s.champion_id_1, s.champion_id_2
+                GROUP BY s.patch, s.queue_id, s.team_size, s.pair_key, s.champion_id_1, s.champion_id_2
                 """
             )
             registered.append("v_arena_duo_stats")
+
+        if {"fact_arena_matches", "fact_arena_subteams"}.issubset(has):
+            comp_join = (
+                """
+                LEFT JOIN dim_champions dc1 ON s.patch = dc1.patch AND s.champion_id_1 = dc1.champion_id
+                LEFT JOIN dim_champions dc2 ON s.patch = dc2.patch AND s.champion_id_2 = dc2.champion_id
+                LEFT JOIN dim_champions dc3 ON s.patch = dc3.patch AND s.champion_id_3 = dc3.champion_id
+                """
+                if "dim_champions" in has
+                else ""
+            )
+            c1_expr = (
+                "COALESCE(dc1.name_zh, CAST(s.champion_id_1 AS VARCHAR))"
+                if "dim_champions" in has
+                else "CAST(s.champion_id_1 AS VARCHAR)"
+            )
+            c2_expr = (
+                "COALESCE(dc2.name_zh, CAST(s.champion_id_2 AS VARCHAR))"
+                if "dim_champions" in has
+                else "CAST(s.champion_id_2 AS VARCHAR)"
+            )
+            c3_expr = (
+                "CASE WHEN s.champion_id_3 > 0 THEN COALESCE(dc3.name_zh, CAST(s.champion_id_3 AS VARCHAR)) ELSE '' END"
+                if "dim_champions" in has
+                else "CASE WHEN s.champion_id_3 > 0 THEN CAST(s.champion_id_3 AS VARCHAR) ELSE '' END"
+            )
+            self._conn.execute(
+                f"""
+                CREATE OR REPLACE VIEW v_arena_comp_stats AS
+                SELECT
+                    s.patch,
+                    s.queue_id,
+                    s.team_size,
+                    s.comp_key,
+                    s.champion_id_1,
+                    s.champion_id_2,
+                    s.champion_id_3,
+                    ANY_VALUE({c1_expr}) AS champion_1_zh,
+                    ANY_VALUE({c2_expr}) AS champion_2_zh,
+                    ANY_VALUE({c3_expr}) AS champion_3_zh,
+                    COUNT(*) AS games,
+                    ROUND(AVG(s.placement), 2) AS avg_placement,
+                    ROUND(AVG(CASE WHEN s.is_top1 THEN 1.0 ELSE 0.0 END), 4) AS top1_rate,
+                    ROUND(AVG(CASE WHEN s.is_top_half THEN 1.0 ELSE 0.0 END), 4) AS win_rate,
+                    ROUND(AVG(s.team_damage_to_champions), 0) AS avg_team_damage
+                FROM fact_arena_subteams s
+                INNER JOIN fact_arena_matches m ON s.match_id = m.match_id
+                {comp_join}
+                WHERE m.is_valid_match = TRUE AND s.placement > 0
+                GROUP BY s.patch, s.queue_id, s.team_size, s.comp_key, s.champion_id_1, s.champion_id_2, s.champion_id_3
+                """
+            )
+            registered.append("v_arena_comp_stats")
 
         if {"fact_arena_matches", "fact_arena_participant_augments"}.issubset(has):
             aug_join = (
@@ -143,25 +214,31 @@ class ArenaAnalyticsDB:
                 if "dim_augments" in has
                 else ""
             )
-            aug_name = "COALESCE(da.name_zh, CAST(a.augment_id AS VARCHAR))" if "dim_augments" in has else "CAST(a.augment_id AS VARCHAR)"
+            aug_name = (
+                "COALESCE(da.name_zh, CAST(a.augment_id AS VARCHAR))"
+                if "dim_augments" in has
+                else "CAST(a.augment_id AS VARCHAR)"
+            )
             aug_rarity = "COALESCE(da.rarity_zh, '未知')" if "dim_augments" in has else "'未知'"
             self._conn.execute(
                 f"""
                 CREATE OR REPLACE VIEW v_arena_augment_stats AS
                 SELECT
                     a.patch,
+                    a.queue_id,
                     a.augment_id,
                     ANY_VALUE({aug_name}) AS augment_name_zh,
                     ANY_VALUE({aug_rarity}) AS rarity_zh,
                     COUNT(*) AS picks,
                     ROUND(AVG(a.placement), 2) AS avg_placement,
                     ROUND(AVG(CASE WHEN a.is_top1 THEN 1.0 ELSE 0.0 END), 4) AS top1_rate,
+                    ROUND(AVG(CASE WHEN a.is_top_half THEN 1.0 ELSE 0.0 END), 4) AS win_rate,
                     ROUND(AVG(CASE WHEN a.is_top4 THEN 1.0 ELSE 0.0 END), 4) AS top4_rate
                 FROM fact_arena_participant_augments a
                 INNER JOIN fact_arena_matches m ON a.match_id = m.match_id
                 {aug_join}
                 WHERE m.is_valid_match = TRUE AND a.placement > 0
-                GROUP BY a.patch, a.augment_id
+                GROUP BY a.patch, a.queue_id, a.augment_id
                 """
             )
             registered.append("v_arena_augment_stats")
@@ -181,6 +258,7 @@ class ArenaAnalyticsDB:
                 CREATE OR REPLACE VIEW v_arena_champion_augment_synergy AS
                 SELECT
                     a.patch,
+                    a.queue_id,
                     a.champion_id,
                     ANY_VALUE({champ_syn_expr}) AS champion_name_zh,
                     a.augment_id,
@@ -189,13 +267,13 @@ class ArenaAnalyticsDB:
                     COUNT(*) AS picks,
                     ROUND(AVG(a.placement), 2) AS avg_placement,
                     ROUND(AVG(CASE WHEN a.is_top1 THEN 1.0 ELSE 0.0 END), 4) AS top1_rate,
-                    ROUND(AVG(CASE WHEN a.is_top4 THEN 1.0 ELSE 0.0 END), 4) AS top4_rate
+                    ROUND(AVG(CASE WHEN a.is_top_half THEN 1.0 ELSE 0.0 END), 4) AS win_rate
                 FROM fact_arena_participant_augments a
                 INNER JOIN fact_arena_matches m ON a.match_id = m.match_id
                 {aug_join}
                 {champ_join_synergy}
                 WHERE m.is_valid_match = TRUE AND a.placement > 0
-                GROUP BY a.patch, a.champion_id, a.augment_id
+                GROUP BY a.patch, a.queue_id, a.champion_id, a.augment_id
                 """
             )
             registered.append("v_arena_champion_augment_synergy")
@@ -206,25 +284,32 @@ class ArenaAnalyticsDB:
                 if "dim_items" in has
                 else ""
             )
-            item_name = "COALESCE(di.name_zh, CAST(i.item_id AS VARCHAR))" if "dim_items" in has else "CAST(i.item_id AS VARCHAR)"
-            item_cat = "COALESCE(di.item_category, 'unknown')" if "dim_items" in has else "'unknown'"
+            item_name = (
+                "COALESCE(di.name_zh, CAST(i.item_id AS VARCHAR))"
+                if "dim_items" in has
+                else "CAST(i.item_id AS VARCHAR)"
+            )
+            item_cat = (
+                "COALESCE(di.item_category, 'unknown')" if "dim_items" in has else "'unknown'"
+            )
             self._conn.execute(
                 f"""
                 CREATE OR REPLACE VIEW v_arena_item_stats AS
                 SELECT
                     i.patch,
+                    i.queue_id,
                     i.item_id,
                     ANY_VALUE({item_name}) AS item_name_zh,
                     ANY_VALUE({item_cat}) AS item_category,
                     COUNT(*) AS picks,
                     ROUND(AVG(i.placement), 2) AS avg_placement,
                     ROUND(AVG(CASE WHEN i.is_top1 THEN 1.0 ELSE 0.0 END), 4) AS top1_rate,
-                    ROUND(AVG(CASE WHEN i.is_top4 THEN 1.0 ELSE 0.0 END), 4) AS top4_rate
+                    ROUND(AVG(CASE WHEN i.is_top_half THEN 1.0 ELSE 0.0 END), 4) AS win_rate
                 FROM fact_arena_participant_items i
                 INNER JOIN fact_arena_matches m ON i.match_id = m.match_id
                 {item_join}
                 WHERE m.is_valid_match = TRUE AND i.placement > 0 AND i.item_slot < 6
-                GROUP BY i.patch, i.item_id
+                GROUP BY i.patch, i.queue_id, i.item_id
                 """
             )
             registered.append("v_arena_item_stats")
@@ -244,13 +329,14 @@ class ArenaAnalyticsDB:
                 f"""
                 CREATE OR REPLACE VIEW v_arena_ban_stats AS
                 WITH patch_totals AS (
-                    SELECT patch, COUNT(*) AS total_matches
+                    SELECT patch, queue_id, COUNT(*) AS total_matches
                     FROM fact_arena_matches
                     WHERE is_valid_match = TRUE
-                    GROUP BY patch
+                    GROUP BY patch, queue_id
                 )
                 SELECT
                     b.patch,
+                    b.queue_id,
                     b.champion_id,
                     ANY_VALUE({ban_name}) AS champion_name_zh,
                     COUNT(*) AS ban_votes,
@@ -259,10 +345,10 @@ class ArenaAnalyticsDB:
                     ROUND(COUNT(DISTINCT b.match_id) * 1.0 / NULLIF(MAX(pt.total_matches), 0), 4) AS match_ban_rate
                 FROM fact_arena_bans b
                 INNER JOIN fact_arena_matches m ON b.match_id = m.match_id
-                INNER JOIN patch_totals pt ON b.patch = pt.patch
+                INNER JOIN patch_totals pt ON b.patch = pt.patch AND b.queue_id = pt.queue_id
                 {ban_join}
                 WHERE m.is_valid_match = TRUE
-                GROUP BY b.patch, b.champion_id
+                GROUP BY b.patch, b.queue_id, b.champion_id
                 """
             )
             registered.append("v_arena_ban_stats")
@@ -271,11 +357,7 @@ class ArenaAnalyticsDB:
 
     def query_pl(self, sql: str, params: list[Any] | None = None) -> pl.DataFrame:
         rel = self._conn.sql(sql, params=params) if params else self._conn.sql(sql)
-        arrow_table = (
-            rel.to_arrow_table()
-            if hasattr(rel, "to_arrow_table")
-            else rel.arrow()
-        )
+        arrow_table = rel.to_arrow_table() if hasattr(rel, "to_arrow_table") else rel.arrow()
         return pl.from_arrow(arrow_table)
 
     def export_gold_parquets(self) -> list[Path]:
@@ -284,6 +366,7 @@ class ArenaAnalyticsDB:
         gold_views = [
             "v_arena_champion_stats",
             "v_arena_duo_stats",
+            "v_arena_comp_stats",
             "v_arena_augment_stats",
             "v_arena_champion_augment_synergy",
             "v_arena_item_stats",

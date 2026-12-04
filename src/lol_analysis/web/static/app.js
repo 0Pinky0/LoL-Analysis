@@ -56,15 +56,15 @@ function fmtDate(iso) {
   }
 }
 
-function placementClass(place) {
+function placementClass(place, cutoff = 3) {
   if (place === 1) return "top1";
-  if (place >= 1 && place <= 4) return "top4";
+  if (place >= 1 && place <= cutoff) return "top4";
   return "bot4";
 }
 
-function placementLabel(place) {
+function placementLabel(place, cutoff = 3) {
   if (place === 1) return "#1 吃鸡";
-  if (place > 0 && place <= 4) return `#${place} 前四`;
+  if (place > 0 && place <= cutoff) return `#${place} 胜出`;
   return place > 0 ? `#${place}` : "—";
 }
 
@@ -88,7 +88,15 @@ function renderOverview(ov) {
   document.getElementById("kpi-champions").textContent = t.champions_cataloged ?? 0;
   document.getElementById("kpi-codex").textContent = `${t.augments_cataloged ?? 0} / ${t.arena_items_cataloged ?? 0}`;
 
-  // Populate patch selectors
+  // Populate queue & patch selectors
+  const queueSel = document.getElementById("meta-queue-select");
+  const queues = ov.available_queues || [];
+  const queueOptions = queues.map(
+    (q) => `<option value="${q.queue_id}">${esc(q.label)} (${q.total_matches}局)</option>`
+  );
+  queueOptions.push(`<option value="">全部队列 · All Queues</option>`);
+  queueSel.innerHTML = queueOptions.join("");
+
   const metaSel = document.getElementById("meta-patch-select");
   const matchPatches = ov.match_patches || [];
   metaSel.innerHTML = matchPatches.length
@@ -140,11 +148,18 @@ function bindEvents() {
     if (rid) runPlayerSearch(rid, plat, "auto");
   });
 
-  ["meta-patch-select", "meta-sort-select", "meta-min-games", "meta-search"].forEach((id) => {
+  ["meta-queue-select", "meta-patch-select", "meta-sort-select", "meta-min-games", "meta-search"].forEach((id) => {
     document.getElementById(id).addEventListener("input", () => loadChampions());
   });
-  document.getElementById("meta-patch-select").addEventListener("change", () => loadDuos());
+  ["meta-queue-select", "meta-patch-select"].forEach((id) => {
+    document.getElementById(id).addEventListener("change", () => {
+      loadChampions();
+      loadDuos();
+      loadComps();
+    });
+  });
   document.getElementById("duo-search").addEventListener("input", () => loadDuos());
+  document.getElementById("comp-search").addEventListener("input", () => loadComps());
 
   document.querySelectorAll(".subtab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -199,6 +214,7 @@ function switchTab(tab) {
     state.metaLoaded = true;
     loadChampions();
     loadDuos();
+    loadComps();
   }
   if (tab === "codex" && !state.codexLoaded) {
     state.codexLoaded = true;
@@ -243,12 +259,12 @@ function renderPlayerResult(data) {
           ${esc(data.riot_id)}
           <span class="source-badge">${esc(data.platform.toUpperCase())} · ${esc(sourceLabel)}</span>
         </h2>
-        <p class="muted" style="margin-top:4px;">点击下方任意对局卡片查看完整 16 人 8 队复盘面板</p>
+        <p class="muted" style="margin-top:4px;">点击下方任意对局卡片查看完整小队与全员复盘面板</p>
       </div>
       <div class="summary-stats">
         <div class="summary-stat"><strong>${sum.games ?? 0}</strong><span>近期斗魂场次</span></div>
         <div class="summary-stat"><strong>${sum.avg_placement ? "#" + sum.avg_placement : "—"}</strong><span>平均名次</span></div>
-        <div class="summary-stat"><strong>${fmtPct(sum.top4_rate)}</strong><span>前四率 (${sum.top4_count ?? 0}/${sum.games ?? 0})</span></div>
+        <div class="summary-stat"><strong>${fmtPct(sum.win_rate ?? sum.top4_rate)}</strong><span>胜率 (${sum.win_count ?? sum.top4_count ?? 0}/${sum.games ?? 0})</span></div>
         <div class="summary-stat"><strong>${sum.top1_count ?? 0}</strong><span>吃鸡次数 (#1)</span></div>
       </div>
     </div>
@@ -267,7 +283,12 @@ function renderPlayerResult(data) {
 
   for (const m of matches) {
     const p = m.player;
-    const pCls = placementClass(p.placement);
+    const cutoff = m.top_half_cutoff || (p.team_size === 3 ? 3 : 4);
+    const pCls = placementClass(p.placement, cutoff);
+    const modeTag = p.team_size === 3 ? "3×6" : "2×8";
+    const matesText = (p.teammates && p.teammates.length)
+      ? p.teammates.map((t) => t.name_zh).join(" + ")
+      : (p.partner_name_zh || "—");
     const augHtml = (p.augments || [])
       .map(
         (a) => `
@@ -294,8 +315,8 @@ function renderPlayerResult(data) {
     html += `
       <div class="match-card ${pCls}" data-match-id="${esc(m.match_id)}">
         <div>
-          <div class="place-badge">${esc(placementLabel(p.placement))}</div>
-          <div class="place-sub">Patch ${esc(m.patch)} · ${fmtDuration(m.game_duration_sec)}</div>
+          <div class="place-badge">${esc(placementLabel(p.placement, cutoff))}</div>
+          <div class="place-sub">${modeTag} · Patch ${esc(m.patch)} · ${fmtDuration(m.game_duration_sec)}</div>
           <div class="place-sub">${esc(fmtDate(m.game_start_utc))}</div>
         </div>
 
@@ -303,7 +324,7 @@ function renderPlayerResult(data) {
           <img class="champ-icon" src="${esc(p.champion_icon_url)}" alt="${esc(p.champion_name_zh)}" />
           <div>
             <div style="font-weight:700;color:var(--gold-bright);">${esc(p.champion_name_zh)}</div>
-            <div class="entity-sub">搭档: ${esc(p.partner_name_zh || "—")}</div>
+            <div class="entity-sub">队友: ${esc(matesText)}</div>
           </div>
         </div>
 
@@ -331,14 +352,15 @@ async function openMatchModal(matchId) {
   const modal = document.getElementById("match-modal");
   const body = document.getElementById("modal-body");
   document.getElementById("modal-title").textContent = `对局复盘 · ${matchId}`;
-  document.getElementById("modal-subtitle").textContent = "加载完整 16 人 8 队数据...";
+  document.getElementById("modal-subtitle").textContent = "加载完整全员对局数据...";
   body.innerHTML = `<p class="muted">加载中...</p>`;
   modal.classList.remove("hidden");
 
   try {
     const detail = await fetchJson(`matches/${encodeURIComponent(matchId)}`);
+    const cutoff = detail.top_half_cutoff || (detail.team_size === 3 ? 3 : 4);
     document.getElementById("modal-subtitle").textContent =
-      `Platform: ${String(detail.platform).toUpperCase()} · Patch ${detail.patch} · 时长 ${fmtDuration(detail.game_duration_sec)} · ${detail.participant_count} 人`;
+      `${detail.queue_label || ("Queue " + detail.queue_id)} · ${String(detail.platform).toUpperCase()} · Patch ${detail.patch} · 时长 ${fmtDuration(detail.game_duration_sec)} · ${detail.participant_count} 人 (${detail.subteam_count || 6} 队)`;
 
     let html = "";
     if (detail.bans && detail.bans.length) {
@@ -387,7 +409,7 @@ async function openMatchModal(matchId) {
 
       html += `
         <div class="subteam-box ${st.is_top1 ? "top1" : ""}">
-          <div class="subteam-header">${esc(placementLabel(st.placement))} · 小队 #${st.subteam_id}</div>
+          <div class="subteam-header">${esc(placementLabel(st.placement, cutoff))} · 小队 #${st.subteam_id} (${(st.members || []).length}人)</div>
           ${membersHtml}
         </div>
       `;
@@ -403,23 +425,31 @@ function closeModal() {
   document.getElementById("match-modal").classList.add("hidden");
 }
 
-/* --- TAB 2: Champions & Duos --- */
+/* --- TAB 2: Champions, Duo Cores & 3-Man Comps --- */
 
 async function loadChampions() {
   const tbody = document.getElementById("champions-tbody");
   const patch = document.getElementById("meta-patch-select").value;
+  const queueId = document.getElementById("meta-queue-select").value;
   const sort = document.getElementById("meta-sort-select").value;
   const minGames = document.getElementById("meta-min-games").value || "1";
   const search = document.getElementById("meta-search").value.trim();
 
   const qs = new URLSearchParams({ patch, sort, min_games: minGames, search });
+  if (queueId) qs.set("queue_id", queueId);
+
   try {
     const data = await fetchJson(`champions?${qs.toString()}`);
+    const cutoff = data.top_half_cutoff || (data.team_size === 3 ? 3 : 4);
+    const thWin = document.getElementById("th-win-rate");
+    if (thWin) thWin.textContent = `胜率 (前${cutoff})`;
     const items = data.items || [];
     if (!items.length) {
       tbody.innerHTML = `<tr><td colspan="9" class="muted">当前筛选条件下暂无英雄数据。</td></tr>`;
       return;
     }
+    const goodPlace = cutoff === 3 ? 3.2 : 3.8;
+    const badPlace = cutoff === 3 ? 4.2 : 5.0;
     tbody.innerHTML = items
       .map(
         (c, idx) => `
@@ -435,12 +465,12 @@ async function loadChampions() {
           </div>
         </td>
         <td class="num">${c.games}</td>
-        <td class="num ${c.avg_placement <= 3.8 ? "good" : c.avg_placement >= 5.0 ? "bad" : ""}">#${Number(c.avg_placement).toFixed(2)}</td>
-        <td class="num ${c.top4_rate >= 0.55 ? "good" : ""}">${fmtPct(c.top4_rate)}</td>
-        <td class="num ${c.top1_rate >= 0.18 ? "warn" : ""}">${fmtPct(c.top1_rate)}</td>
+        <td class="num ${c.avg_placement <= goodPlace ? "good" : c.avg_placement >= badPlace ? "bad" : ""}">#${Number(c.avg_placement).toFixed(2)}</td>
+        <td class="num ${(c.win_rate ?? c.top4_rate) >= 0.55 ? "good" : ""}">${fmtPct(c.win_rate ?? c.top4_rate)}</td>
+        <td class="num ${c.top1_rate >= 0.2 ? "warn" : ""}">${fmtPct(c.top1_rate)}</td>
         <td class="num">${fmtPct(c.ban_rate)}</td>
         <td class="num">${c.avg_kills} / ${c.avg_deaths} / ${c.avg_assists}</td>
-        <td class="num">${Number(c.avg_damage).toLocaleString()}</td>
+        <td class="num">${Number(c.avg_dpm ?? c.avg_damage).toLocaleString()}</td>
       </tr>
     `
       )
@@ -453,14 +483,16 @@ async function loadChampions() {
 async function loadDuos() {
   const tbody = document.getElementById("duos-tbody");
   const patch = document.getElementById("meta-patch-select").value;
+  const queueId = document.getElementById("meta-queue-select").value;
   const search = document.getElementById("duo-search").value.trim();
   const qs = new URLSearchParams({ patch, min_games: "1", search, limit: "50" });
+  if (queueId) qs.set("queue_id", queueId);
 
   try {
     const data = await fetchJson(`duos?${qs.toString()}`);
     const items = data.items || [];
     if (!items.length) {
-      tbody.innerHTML = `<tr><td colspan="7" class="muted">暂无双人组合数据。</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="7" class="muted">暂无双人协同核心数据。</td></tr>`;
       return;
     }
     tbody.innerHTML = items
@@ -476,8 +508,8 @@ async function loadDuos() {
           </div>
         </td>
         <td class="num">${d.games}</td>
-        <td class="num ${d.avg_placement <= 3.8 ? "good" : ""}">#${Number(d.avg_placement).toFixed(2)}</td>
-        <td class="num">${fmtPct(d.top4_rate)}</td>
+        <td class="num ${d.avg_placement <= 3.2 ? "good" : ""}">#${Number(d.avg_placement).toFixed(2)}</td>
+        <td class="num">${fmtPct(d.win_rate ?? d.top4_rate)}</td>
         <td class="num">${fmtPct(d.top1_rate)}</td>
         <td class="num">${Number(d.avg_team_damage).toLocaleString()}</td>
       </tr>
@@ -486,6 +518,52 @@ async function loadDuos() {
       .join("");
   } catch (err) {
     tbody.innerHTML = `<tr><td colspan="7" class="bad">加载失败：${esc(err.message)}</td></tr>`;
+  }
+}
+
+async function loadComps() {
+  const tbody = document.getElementById("comps-tbody");
+  if (!tbody) return;
+  const patch = document.getElementById("meta-patch-select").value;
+  const queueId = document.getElementById("meta-queue-select").value;
+  const search = document.getElementById("comp-search").value.trim();
+  const qs = new URLSearchParams({ patch, min_games: "1", search, limit: "50" });
+  if (queueId) qs.set("queue_id", queueId);
+
+  try {
+    const data = await fetchJson(`comps?${qs.toString()}`);
+    const items = data.items || [];
+    if (!items.length) {
+      tbody.innerHTML = `<tr><td colspan="8" class="muted">暂无完整阵容数据。</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = items
+      .map((c, idx) => {
+        const imgs = (c.members || [])
+          .map((m) => `<img class="champ-icon sm" src="${esc(m.icon_url)}" alt="${esc(m.name_zh)}" title="${esc(m.name_zh)}" />`)
+          .join("");
+        const names = (c.members || []).map((m) => m.name_zh).join(" + ");
+        return `
+      <tr>
+        <td class="muted">${idx + 1}</td>
+        <td>
+          <div class="entity-cell">
+            ${imgs}
+            <div style="font-weight:600;color:var(--gold-bright);">${esc(names)}</div>
+          </div>
+        </td>
+        <td class="num">${c.team_size}人队</td>
+        <td class="num">${c.games}</td>
+        <td class="num ${c.avg_placement <= 3.2 ? "good" : ""}">#${Number(c.avg_placement).toFixed(2)}</td>
+        <td class="num">${fmtPct(c.win_rate)}</td>
+        <td class="num">${fmtPct(c.top1_rate)}</td>
+        <td class="num">${Number(c.avg_team_damage).toLocaleString()}</td>
+      </tr>
+    `;
+      })
+      .join("");
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="8" class="bad">加载失败：${esc(err.message)}</td></tr>`;
   }
 }
 

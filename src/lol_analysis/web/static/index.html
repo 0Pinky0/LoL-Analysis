@@ -24,7 +24,7 @@
           个人战绩复盘 <span>Match Review</span>
         </button>
         <button class="tab-btn" data-tab="meta" role="tab">
-          英雄与双人概览 <span>Champions &amp; Duos</span>
+          英雄与三人阵容 <span>Champions &amp; Comps</span>
         </button>
         <button class="tab-btn" data-tab="codex" role="tab">
           海克斯与装备图鉴 <span>Arena Codex</span>
@@ -70,7 +70,7 @@
           <div>
             <h2>个人斗魂战绩复盘 · Personal Arena Match Review</h2>
             <p class="muted">
-              输入 Riot ID（<code>Name#TAG</code>）查询近期斗魂竞技场（Queue 1700）对局记录，点击任意对局可展开完整 16 人 8 队复盘战报。
+              输入 Riot ID（<code>Name#TAG</code>）查询近期斗魂竞技场（优先 3×6 队列 1750，兼容 1740 / 1700）对局记录，点击任意对局可展开完整 18 人 6 队复盘战报。
             </p>
           </div>
         </div>
@@ -107,23 +107,24 @@
       <div id="player-result" class="player-result hidden"></div>
     </section>
 
-    <!-- TAB 2: Champion & Duo Meta -->
+    <!-- TAB 2: Champion, Duo Synergy & 3-Man Comp Meta -->
     <section class="tab-panel" id="tab-meta">
       <div class="panel-card">
         <div class="panel-header wrap">
           <div>
             <h2>英雄表现概览 · Champion Arena Stats</h2>
-            <p class="muted">按版本聚合有效斗魂对局的英雄平均名次、前四率、吃鸡率与 Ban 率。</p>
+            <p class="muted" id="meta-subtitle">按版本与队列聚合有效斗魂对局的英雄平均名次、胜率（3×6 为前三 / 2×8 为前四）、吃鸡率、Ban 率与分均伤害。</p>
           </div>
           <div class="controls">
+            <select id="meta-queue-select" aria-label="Queue"></select>
             <select id="meta-patch-select" aria-label="Patch"></select>
             <select id="meta-sort-select" aria-label="Sort">
               <option value="avg_placement">按平均名次 · Avg Placement</option>
-              <option value="top4_rate">按前四率 · Top 4 Rate</option>
+              <option value="win_rate">按胜率(前半区) · Win Rate</option>
               <option value="top1_rate">按吃鸡率 · Top 1 Rate</option>
               <option value="games">按登场场次 · Games</option>
               <option value="ban_rate">按 Ban 率 · Ban Rate</option>
-              <option value="avg_damage">按场均伤害 · Avg Damage</option>
+              <option value="avg_dpm">按分均伤害 · Avg DPM</option>
             </select>
             <input id="meta-min-games" type="number" min="1" value="1" title="最小场次" />
             <input id="meta-search" type="search" placeholder="筛选英雄名（中/英）..." />
@@ -138,11 +139,11 @@
                 <th>英雄 · Champion</th>
                 <th class="num">场次</th>
                 <th class="num">平均名次</th>
-                <th class="num">前四率 Top4</th>
-                <th class="num">吃鸡率 Top1</th>
+                <th class="num" id="th-win-rate">胜率 (前三)</th>
+                <th class="num">吃鸡率 #1</th>
                 <th class="num">Ban 率</th>
                 <th class="num">均 K/D/A</th>
-                <th class="num">均伤害</th>
+                <th class="num">分均伤害 DPM</th>
               </tr>
             </thead>
             <tbody id="champions-tbody"></tbody>
@@ -153,11 +154,11 @@
       <div class="panel-card">
         <div class="panel-header wrap">
           <div>
-            <h2>双人英雄组合 · Duo Synergies</h2>
-            <p class="muted">统计同队 2v2 双人搭档组合的登场次数与名次表现。</p>
+            <h2>队内核心双人协同 · Core Teammate Synergy Pairs</h2>
+            <p class="muted">将 3 人小队拆解为队内两两协同核心（每支 3 人队贡献 3 组核心搭档），输入英雄名即可检索最佳队友搭配。</p>
           </div>
           <div class="controls">
-            <input id="duo-search" type="search" placeholder="搜索搭档英雄..." />
+            <input id="duo-search" type="search" placeholder="搜索核心英雄（如 亚索 / 悠米）..." />
           </div>
         </div>
 
@@ -166,15 +167,45 @@
             <thead>
               <tr>
                 <th>#</th>
-                <th>双人组合 · Duo Pair</th>
+                <th>双人核心 · Synergy Pair</th>
                 <th class="num">场次</th>
                 <th class="num">平均名次</th>
-                <th class="num">前四率 Top4</th>
-                <th class="num">吃鸡率 Top1</th>
-                <th class="num">双人总均伤</th>
+                <th class="num">胜率</th>
+                <th class="num">吃鸡率 #1</th>
+                <th class="num">小队总均伤</th>
               </tr>
             </thead>
             <tbody id="duos-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel-card">
+        <div class="panel-header wrap">
+          <div>
+            <h2>完整三人阵容榜 · Full 3-Champion Squad Comps</h2>
+            <p class="muted">展示完整 3 人（或历史 2 人）小队阵容的实战名次与总伤害表现，支持按单个英雄筛选包含该英雄的完整阵容。</p>
+          </div>
+          <div class="controls">
+            <input id="comp-search" type="search" placeholder="按英雄名筛选完整阵容..." />
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>完整阵容 · Squad Composition</th>
+                <th class="num">规模</th>
+                <th class="num">场次</th>
+                <th class="num">平均名次</th>
+                <th class="num">胜率</th>
+                <th class="num">吃鸡率 #1</th>
+                <th class="num">小队总均伤</th>
+              </tr>
+            </thead>
+            <tbody id="comps-tbody"></tbody>
           </table>
         </div>
       </div>

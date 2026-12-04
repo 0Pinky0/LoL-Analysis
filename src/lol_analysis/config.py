@@ -43,7 +43,8 @@ class RiotConfig(BaseModel):
 
 
 class ArenaConfig(BaseModel):
-    queue_ids: list[int] = Field(default_factory=lambda: [1700])
+    queue_ids: list[int] = Field(default_factory=lambda: [1750])
+    review_fallback_queue_ids: list[int] = Field(default_factory=lambda: [1740, 1700])
     game_mode: str = "CHERRY"
     min_valid_duration_seconds: int = 240
     matches_per_player_per_pass: int = 20

@@ -15,8 +15,10 @@ riot:
   max_retries: 4
 
 arena:
-  # Primary Arena queue IDs (1700 = standard Arena; 1710 = alternate Arena variant if active)
-  queue_ids: [1700]
+  # Primary Arena queue IDs (1750 = 3v3v3v3v3v3 Arena 3x6; 1740 = Bravery 3x6; 1700 = legacy 2x8)
+  queue_ids: [1750]
+  # Fallback queue IDs checked during live personal match review if primary queue has no games
+  review_fallback_queue_ids: [1740, 1700]
   # Expected gameMode value for strict filtering during ETL
   game_mode: "CHERRY"
   # Minimum match duration (seconds) to consider a non-remake valid match in analytics views
