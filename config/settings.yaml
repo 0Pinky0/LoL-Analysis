@@ -1,0 +1,53 @@
+# LoL Arena Data Acquisition & Storage Configuration
+
+riot:
+  # Path to API key file (relative to project root); overridden by RIOT_API_KEY env var
+  api_key_file: "api-key.txt"
+  # Default target platform (kr, na1, euw1, jp1, tw2, sg2, oc1, vn2, eun1, br1, la1, la2, tr1, ru, me1)
+  default_platform: "kr"
+  # Request timeout in seconds
+  timeout_seconds: 20.0
+  # Conservative safety buffer below Riot's Development Key limit (20/1s, 100/2min)
+  # Dynamic X-App-Rate-Limit / X-Method-Rate-Limit headers will also adjust automatically.
+  fallback_rate_limits:
+    - [18, 1]
+    - [95, 120]
+  max_retries: 4
+
+arena:
+  # Primary Arena queue IDs (1700 = standard Arena; 1710 = alternate Arena variant if active)
+  queue_ids: [1700]
+  # Expected gameMode value for strict filtering during ETL
+  game_mode: "CHERRY"
+  # Minimum match duration (seconds) to consider a non-remake valid match in analytics views
+  min_valid_duration_seconds: 240
+  # Snowball BFS settings
+  matches_per_player_per_pass: 20
+  # Seed discovery via League-V4 when no manual Riot ID seeds are provided
+  default_seed_queue: "RANKED_SOLO_5x5"
+  default_seed_tiers:
+    - ["GOLD", "I"]
+    - ["PLATINUM", "I"]
+    - ["EMERALD", "I"]
+    - ["DIAMOND", "IV"]
+  # Optional explicit Riot IDs ("GameName#TAG") to seed Arena crawl directly
+  seed_riot_ids: []
+
+static_data:
+  # Primary display locale for DDragon & CDragon
+  locale_ddragon: "zh_CN"
+  locale_cdragon: "zh_cn"
+  # Keep English names alongside Chinese for cross-referencing guides/stats
+  include_english: true
+
+storage:
+  data_dir: "data"
+  state_db: "data/state/crawler.sqlite"
+  static_dir: "data/static"
+  raw_dir: "data/raw"
+  silver_dir: "data/silver"
+  gold_dir: "data/gold"
+  analytics_db: "data/gold/arena_analytics.duckdb"
+  # Number of matches packed into each Bronze .jsonl.zst shard (avoids tiny-file explosion on Windows)
+  raw_shard_max_records: 500
+  zstd_compression_level: 3

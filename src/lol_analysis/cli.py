@@ -1,0 +1,307 @@
+"""Command-line interface for LoL Arena acquisition, ETL, and DuckDB analytics."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from lol_analysis.clients.riot_api import RiotAuthError, RiotClient
+from lol_analysis.collectors.arena_crawler import ArenaCrawler
+from lol_analysis.config import Settings, load_settings
+from lol_analysis.etl.arena_etl import ArenaETL
+from lol_analysis.static_data.sync import StaticDataSyncer
+from lol_analysis.storage.analytics_db import ArenaAnalyticsDB
+from lol_analysis.storage.raw_store import RawShardWriter
+from lol_analysis.storage.state_db import StateDB
+
+app = typer.Typer(
+    name="lol-arena",
+    help="League of Legends Arena match data acquisition, storage & DuckDB analytics CLI.",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+def _configure_logging(verbose: bool) -> None:
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.INFO,
+        format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+    )
+
+
+def _get_settings(config: Path | None) -> Settings:
+    return load_settings(config_path=config)
+
+
+@app.command("check-key")
+def check_key(
+    platform: str = typer.Option("kr", "--platform", "-p", help="Target platform (e.g. kr, na1, euw1)."),
+    config: Path | None = typer.Option(None, "--config", "-c", help="Optional path to settings.yaml."),
+) -> None:
+    """Verify Riot API key validity without printing the secret key."""
+    settings = _get_settings(config)
+    try:
+        with RiotClient.from_settings(settings) as client:
+            data = client.get_platform_status(platform)
+            console.print(
+                f"[bold green]API Key 有效[/bold green] | 平台: [cyan]{data.get('name', platform)}[/cyan] "
+                f"(ID: {data.get('id', platform.upper())})"
+            )
+    except RiotAuthError as exc:
+        console.print(f"[bold red]API Key 认证失败[/bold red]: {exc}")
+        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        console.print(f"[bold red]检查失败[/bold red]: {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+@app.command("sync-static")
+def sync_static(
+    patch: str = typer.Option("latest", "--patch", help="Target patch (e.g. 16.23) or 'latest'."),
+    force: bool = typer.Option(False, "--force", help="Re-download even if patch snapshot exists."),
+    config: Path | None = typer.Option(None, "--config", "-c", help="Optional path to settings.yaml."),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Sync Data Dragon + CommunityDragon static data (champions, Arena items, augments, queues)."""
+    _configure_logging(verbose)
+    settings = _get_settings(config)
+    with StaticDataSyncer(settings) as syncer, StateDB(settings.state_db_path) as state_db:
+        res = syncer.sync_patch(target_patch=patch, force=force)
+        state_db.record_static_patch(res.patch, res.ddragon_version, res.cdragon_version)
+
+    with ArenaAnalyticsDB(settings) as adb:
+        views = adb.refresh_views()
+
+    status_tag = "[yellow]已缓存跳过[/yellow]" if res.skipped else "[bold green]同步完成[/bold green]"
+    console.print(
+        f"{status_tag} | Patch: [cyan]{res.patch}[/cyan] "
+        f"(DDragon: {res.ddragon_version}, CDragon: {res.cdragon_version})"
+    )
+    console.print(
+        f"  英雄: {res.champions_count} | 装备(含竞技场/棱彩): {res.items_count} | "
+        f"海克斯强化: {res.augments_count} | 队列: {res.queues_count} | 召唤师技能: {res.summoner_spells_count}"
+    )
+    console.print(f"  DuckDB 已刷新视图: {', '.join(views)}")
+
+
+@app.command("crawl")
+def crawl(
+    platform: str = typer.Option("kr", "--platform", "-p", help="Target platform (kr, na1, euw1, jp1, tw2, sg2...)."),
+    max_matches: int = typer.Option(50, "--max-matches", "-n", help="Max new Arena matches to fetch this run."),
+    seed: list[str] = typer.Option([], "--seed", "-s", help="Seed Riot ID(s) in Name#TAG format (repeatable)."),
+    puuid: list[str] = typer.Option([], "--puuid", help="Seed encrypted PUUID(s) (repeatable)."),
+    queue: list[int] = typer.Option([], "--queue", "-q", help="Arena queue ID(s), default from settings (1700)."),
+    matches_per_player: int | None = typer.Option(None, "--per-player", help="Match IDs to inspect per player."),
+    auto_etl: bool = typer.Option(True, "--auto-etl/--no-auto-etl", help="Automatically sync new patches & build Silver/DuckDB views after crawl."),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Crawl Arena matches using snowball BFS and save to Bronze .jsonl.zst shards."""
+    _configure_logging(verbose)
+    settings = _get_settings(config)
+    settings.ensure_data_dirs()
+
+    try:
+        with (
+            RiotClient.from_settings(settings) as client,
+            StateDB(settings.state_db_path) as state_db,
+        ):
+            writer = RawShardWriter(
+                raw_dir=settings.raw_dir_path,
+                state_db=state_db,
+                max_records_per_shard=settings.storage.raw_shard_max_records,
+                compression_level=settings.storage.zstd_compression_level,
+            )
+            crawler = ArenaCrawler(settings, client, state_db, writer)
+
+            def _log_progress(st) -> None:
+                if st.matches_fetched > 0 and (st.matches_fetched % 10 == 0 or st.matches_fetched == max_matches):
+                    console.print(
+                        f"  [green]已抓取 {st.matches_fetched}/{max_matches} 局[/green] | "
+                        f"查询玩家: {st.players_queried} | 发现新局 ID: {st.match_ids_discovered} | "
+                        f"新扩展斗魂玩家: {st.arena_players_discovered}"
+                    )
+
+            stats = crawler.crawl(
+                platform=platform,
+                max_matches=max_matches,
+                queue_ids=queue or None,
+                seed_riot_ids=seed or None,
+                seed_puuids=puuid or None,
+                matches_per_player=matches_per_player,
+                on_progress=_log_progress,
+            )
+    except RiotAuthError as exc:
+        console.print(f"[bold red]抓取中止 (API Key 认证失败)[/bold red]: {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[bold green]抓取结束[/bold green] ({stats.stopped_reason}) | 平台: {stats.platform} | "
+        f"入库对局: [cyan]{stats.matches_fetched}[/cyan] | 发现玩家: {stats.arena_players_discovered} | "
+        f"涉及版本: {sorted(stats.patches_seen)}"
+    )
+
+    if auto_etl and stats.matches_fetched > 0:
+        with StaticDataSyncer(settings) as syncer, StateDB(settings.state_db_path) as state_db:
+            for p in sorted(stats.patches_seen):
+                res = syncer.sync_patch(target_patch=p, force=False)
+                state_db.record_static_patch(res.patch, res.ddragon_version, res.cdragon_version)
+        etl = ArenaETL(settings)
+        etl_res = etl.build_silver()
+        with ArenaAnalyticsDB(settings) as adb:
+            views = adb.refresh_views()
+            adb.export_gold_parquets()
+        console.print(
+            f"[bold green]Silver ETL & Gold 视图已更新[/bold green] | "
+            f"对局: {etl_res.matches_written} | 参与者行: {etl_res.participants_written} | "
+            f"海克斯行: {etl_res.augments_rows_written} | 视图数: {len(views)}"
+        )
+
+
+@app.command("build-silver")
+def build_silver(
+    patch: str | None = typer.Option(None, "--patch", help="Optional single patch to rebuild."),
+    export_gold: bool = typer.Option(True, "--export-gold/--no-export-gold"),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Rebuild Silver Parquet tables from Bronze .jsonl.zst shards and refresh DuckDB views."""
+    _configure_logging(verbose)
+    settings = _get_settings(config)
+    etl = ArenaETL(settings)
+    res = etl.build_silver(target_patch=patch)
+
+    with ArenaAnalyticsDB(settings) as adb:
+        views = adb.refresh_views()
+        exported = adb.export_gold_parquets() if export_gold else []
+
+    console.print(
+        f"[bold green]ETL 完成[/bold green] | 读取分片: {res.shards_read} | "
+        f"版本: {res.patches_written} | 对局: {res.matches_written} | "
+        f"小队: {res.subteams_written} | 参与者: {res.participants_written} | "
+        f"海克斯记录: {res.augments_rows_written} | 装备记录: {res.items_rows_written} | "
+        f"跳过重复: {res.duplicates_skipped}"
+    )
+    console.print(f"  DuckDB 视图: {', '.join(views)}")
+    if exported:
+        console.print(f"  已导出 Gold Parquet: {len(exported)} 个文件至 {settings.gold_dir_path}")
+
+
+@app.command("status")
+def status(
+    config: Path | None = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Show crawl progress, Bronze shard counts, and synced static patches."""
+    settings = _get_settings(config)
+    with StateDB(settings.state_db_path) as state_db:
+        summary = state_db.get_summary_stats()
+
+    t_matches = Table(title="对局抓取状态 (SQLite)")
+    t_matches.add_column("平台")
+    t_matches.add_column("状态")
+    t_matches.add_column("数量", justify="right")
+    for row in summary["matches_by_status"]:
+        t_matches.add_row(str(row["platform"]), str(row["status"]), str(row["cnt"]))
+    console.print(t_matches)
+
+    t_players = Table(title="玩家池状态")
+    t_players.add_column("平台")
+    t_players.add_column("总玩家数", justify="right")
+    t_players.add_column("已查询数", justify="right")
+    for row in summary["players_by_platform"]:
+        t_players.add_row(str(row["platform"]), str(row["cnt"]), str(row["crawled"]))
+    console.print(t_players)
+
+    shards = summary["raw_shards"]
+    console.print(
+        f"Bronze 原始分片: [cyan]{shards['shards']}[/cyan] 个，共 [cyan]{shards['records']}[/cyan] 条对局记录"
+    )
+    if summary["static_patches"]:
+        patches_str = ", ".join(
+            f"{r['patch']} (DD {r['ddragon_version']})" for r in summary["static_patches"]
+        )
+        console.print(f"已同步静态版本: [green]{patches_str}[/green]")
+
+
+@app.command("summary")
+def summary(
+    patch: str | None = typer.Option(None, "--patch", help="Filter by patch (e.g. 16.23)."),
+    min_games: int = typer.Option(2, "--min-games", help="Minimum sample size filter."),
+    top: int = typer.Option(15, "--top", help="Rows to show per table."),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Display quick Arena champion, augment, and duo rankings from DuckDB."""
+    settings = _get_settings(config)
+    with ArenaAnalyticsDB(settings) as adb:
+        views = set(adb.refresh_views())
+        where_patch = "AND patch = ?" if patch else ""
+        params = [patch] if patch else []
+
+        if "v_arena_champion_stats" in views:
+            df_c = adb.query_pl(
+                f"""
+                SELECT patch, champion_name_zh, games, avg_placement, top1_rate, top4_rate, avg_damage
+                FROM v_arena_champion_stats
+                WHERE games >= {int(min_games)} {where_patch}
+                ORDER BY avg_placement ASC, games DESC
+                LIMIT {int(top)}
+                """,
+                params,
+            )
+            _print_df_table(df_c, f"斗魂竞技场英雄榜 (场次 >= {min_games})")
+
+        if "v_arena_augment_stats" in views:
+            df_a = adb.query_pl(
+                f"""
+                SELECT patch, augment_name_zh, rarity_zh, picks, avg_placement, top1_rate, top4_rate
+                FROM v_arena_augment_stats
+                WHERE picks >= {int(min_games)} {where_patch}
+                ORDER BY avg_placement ASC, picks DESC
+                LIMIT {int(top)}
+                """,
+                params,
+            )
+            _print_df_table(df_a, f"海克斯强化表现榜 (选取 >= {min_games})")
+
+        if "v_arena_duo_stats" in views:
+            df_d = adb.query_pl(
+                f"""
+                SELECT patch, champion_1_zh, champion_2_zh, games, avg_placement, top1_rate, top4_rate
+                FROM v_arena_duo_stats
+                WHERE games >= {int(min_games)} {where_patch}
+                ORDER BY avg_placement ASC, games DESC
+                LIMIT {int(top)}
+                """,
+                params,
+            )
+            _print_df_table(df_d, f"双人组合榜 (场次 >= {min_games})")
+
+
+@app.command("sql")
+def run_sql(
+    query: str = typer.Argument(..., help="DuckDB SQL query to run against arena_analytics.duckdb."),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Run an ad-hoc DuckDB SQL query over Silver/Gold Arena views."""
+    settings = _get_settings(config)
+    with ArenaAnalyticsDB(settings) as adb:
+        adb.refresh_views()
+        df = adb.query_pl(query)
+        _print_df_table(df, "DuckDB Query Result")
+
+
+def _print_df_table(df, title: str) -> None:
+    table = Table(title=title)
+    for col in df.columns:
+        table.add_column(str(col))
+    for row in df.iter_rows():
+        table.add_row(*[f"{v:.2%}" if isinstance(v, float) and "rate" in col else str(v) for col, v in zip(df.columns, row, strict=False)])
+    console.print(table)
+
+
+if __name__ == "__main__":
+    app()

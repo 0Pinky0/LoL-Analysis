@@ -1,0 +1,625 @@
+"""Bronze (.jsonl.zst) -> Silver (Hive-partitioned Parquet) ETL for LoL Arena matches.
+
+Produces a 6-table analytical star schema per patch:
+1. fact_arena_matches              (1 row / match)
+2. fact_arena_bans                 (1 row / non-empty ban slot; up to 16 per match)
+3. fact_arena_subteams             (1 row / duo subteam; canonical champion pair)
+4. fact_arena_participants         (1 row / participant; up to 16 per match)
+5. fact_arena_participant_augments (exploded non-zero augment slots 1..6)
+6. fact_arena_participant_items    (exploded non-zero inventory slots 0..6)
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from lol_analysis.config import Settings
+from lol_analysis.static_data.sync import normalize_patch
+from lol_analysis.storage.raw_store import find_raw_shards, iter_raw_shard
+
+logger = logging.getLogger(__name__)
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _extract_placement(participant: dict[str, Any]) -> int:
+    """Resolve Arena duo placement (1..8), checking subteamPlacement then placement."""
+    sub_place = _safe_int(participant.get("subteamPlacement"), 0)
+    if sub_place > 0:
+        return sub_place
+    place = _safe_int(participant.get("placement"), 0)
+    if place > 0:
+        return place
+    return 0
+
+
+def _extract_augments(participant: dict[str, Any]) -> list[int]:
+    """Extract playerAugment1..6 (0 when slot unused)."""
+    return [_safe_int(participant.get(f"playerAugment{i}"), 0) for i in range(1, 7)]
+
+
+def _extract_items(participant: dict[str, Any]) -> list[int]:
+    """Extract item0..6 (0 when slot empty)."""
+    return [_safe_int(participant.get(f"item{i}"), 0) for i in range(7)]
+
+
+def _extract_bans(teams: list[dict[str, Any]]) -> list[tuple[int, int]]:
+    """Return list of (pick_turn, champion_id) for all valid bans (excluding -1)."""
+    bans: list[tuple[int, int]] = []
+    for team in teams or []:
+        for idx, ban in enumerate(team.get("bans", []) or [], start=1):
+            cid = _safe_int(ban.get("championId"), -1)
+            turn = _safe_int(ban.get("pickTurn"), idx)
+            if cid > 0:
+                bans.append((turn, cid))
+    return bans
+
+
+# --- Explicit Arrow Schemas ---
+
+MATCHES_SCHEMA = pa.schema(
+    [
+        ("match_id", pa.string()),
+        ("platform", pa.string()),
+        ("patch", pa.string()),
+        ("game_version", pa.string()),
+        ("queue_id", pa.int32()),
+        ("game_mode", pa.string()),
+        ("map_id", pa.int32()),
+        ("game_creation_ms", pa.int64()),
+        ("game_start_utc", pa.string()),
+        ("game_duration_sec", pa.int32()),
+        ("end_of_game_result", pa.string()),
+        ("participant_count", pa.int16()),
+        ("subteam_count", pa.int16()),
+        ("is_valid_match", pa.bool_()),
+        ("bans_json", pa.string()),
+    ]
+)
+
+BANS_SCHEMA = pa.schema(
+    [
+        ("match_id", pa.string()),
+        ("platform", pa.string()),
+        ("patch", pa.string()),
+        ("queue_id", pa.int32()),
+        ("pick_turn", pa.int16()),
+        ("champion_id", pa.int32()),
+    ]
+)
+
+SUBTEAMS_SCHEMA = pa.schema(
+    [
+        ("match_id", pa.string()),
+        ("platform", pa.string()),
+        ("patch", pa.string()),
+        ("queue_id", pa.int32()),
+        ("game_creation_ms", pa.int64()),
+        ("subteam_id", pa.int16()),
+        ("placement", pa.int16()),
+        ("is_top1", pa.bool_()),
+        ("is_top2", pa.bool_()),
+        ("is_top4", pa.bool_()),
+        ("champion_id_1", pa.int32()),
+        ("champion_id_2", pa.int32()),
+        ("duo_key", pa.string()),
+        ("puuid_1", pa.string()),
+        ("puuid_2", pa.string()),
+        ("team_kills", pa.int32()),
+        ("team_deaths", pa.int32()),
+        ("team_assists", pa.int32()),
+        ("team_damage_to_champions", pa.int64()),
+        ("team_damage_taken", pa.int64()),
+        ("team_gold_earned", pa.int64()),
+    ]
+)
+
+PARTICIPANTS_SCHEMA = pa.schema(
+    [
+        ("match_id", pa.string()),
+        ("participant_id", pa.int16()),
+        ("platform", pa.string()),
+        ("patch", pa.string()),
+        ("queue_id", pa.int32()),
+        ("game_creation_ms", pa.int64()),
+        ("puuid", pa.string()),
+        ("riot_id", pa.string()),
+        ("champion_id", pa.int32()),
+        ("champion_name", pa.string()),
+        ("champ_level", pa.int16()),
+        ("subteam_id", pa.int16()),
+        ("placement", pa.int16()),
+        ("win", pa.bool_()),
+        ("is_top1", pa.bool_()),
+        ("is_top2", pa.bool_()),
+        ("is_top4", pa.bool_()),
+        ("partner_champion_id", pa.int32()),
+        ("partner_puuid", pa.string()),
+        ("kills", pa.int32()),
+        ("deaths", pa.int32()),
+        ("assists", pa.int32()),
+        ("gold_earned", pa.int32()),
+        ("gold_spent", pa.int32()),
+        ("damage_to_champions", pa.int64()),
+        ("physical_damage_to_champions", pa.int64()),
+        ("magic_damage_to_champions", pa.int64()),
+        ("true_damage_to_champions", pa.int64()),
+        ("damage_taken", pa.int64()),
+        ("damage_self_mitigated", pa.int64()),
+        ("total_heal", pa.int64()),
+        ("heals_on_teammates", pa.int64()),
+        ("shielded_on_teammates", pa.int64()),
+        ("time_ccing_others", pa.int32()),
+        ("time_played_sec", pa.int32()),
+        ("time_spent_dead", pa.int32()),
+        ("double_kills", pa.int16()),
+        ("triple_kills", pa.int16()),
+        ("quadra_kills", pa.int16()),
+        ("penta_kills", pa.int16()),
+        ("augment_1", pa.int32()),
+        ("augment_2", pa.int32()),
+        ("augment_3", pa.int32()),
+        ("augment_4", pa.int32()),
+        ("augment_5", pa.int32()),
+        ("augment_6", pa.int32()),
+        ("item_0", pa.int32()),
+        ("item_1", pa.int32()),
+        ("item_2", pa.int32()),
+        ("item_3", pa.int32()),
+        ("item_4", pa.int32()),
+        ("item_5", pa.int32()),
+        ("item_6", pa.int32()),
+        ("summoner_1_id", pa.int32()),
+        ("summoner_2_id", pa.int32()),
+        ("missions_json", pa.string()),
+        ("challenges_json", pa.string()),
+    ]
+)
+
+PARTICIPANT_AUGMENTS_SCHEMA = pa.schema(
+    [
+        ("match_id", pa.string()),
+        ("participant_id", pa.int16()),
+        ("platform", pa.string()),
+        ("patch", pa.string()),
+        ("queue_id", pa.int32()),
+        ("puuid", pa.string()),
+        ("champion_id", pa.int32()),
+        ("subteam_id", pa.int16()),
+        ("placement", pa.int16()),
+        ("is_top1", pa.bool_()),
+        ("is_top4", pa.bool_()),
+        ("augment_slot", pa.int16()),
+        ("augment_id", pa.int32()),
+    ]
+)
+
+PARTICIPANT_ITEMS_SCHEMA = pa.schema(
+    [
+        ("match_id", pa.string()),
+        ("participant_id", pa.int16()),
+        ("platform", pa.string()),
+        ("patch", pa.string()),
+        ("queue_id", pa.int32()),
+        ("puuid", pa.string()),
+        ("champion_id", pa.int32()),
+        ("subteam_id", pa.int16()),
+        ("placement", pa.int16()),
+        ("is_top1", pa.bool_()),
+        ("is_top4", pa.bool_()),
+        ("item_slot", pa.int16()),
+        ("item_id", pa.int32()),
+    ]
+)
+
+
+@dataclass
+class ETLResult:
+    shards_read: int = 0
+    patches_written: list[str] = field(default_factory=list)
+    matches_written: int = 0
+    bans_written: int = 0
+    subteams_written: int = 0
+    participants_written: int = 0
+    augments_rows_written: int = 0
+    items_rows_written: int = 0
+    duplicates_skipped: int = 0
+
+
+def parse_arena_match(
+    payload: dict[str, Any],
+    min_valid_duration: int = 240,
+) -> tuple[
+    dict[str, Any],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+]:
+    """Parse one Match-V5 Arena JSON payload into normalized star-schema rows."""
+    meta = payload.get("metadata", {}) or {}
+    info = payload.get("info", {}) or {}
+
+    match_id = str(meta.get("matchId", ""))
+    platform = str(info.get("platformId", "")).lower() or match_id.split("_", 1)[0].lower()
+    game_version = str(info.get("gameVersion", ""))
+    patch = normalize_patch(game_version) if game_version else "unknown"
+    queue_id = _safe_int(info.get("queueId"), 0)
+    game_mode = str(info.get("gameMode", ""))
+    map_id = _safe_int(info.get("mapId"), 0)
+    game_creation_ms = _safe_int(info.get("gameCreation"), 0)
+    game_duration_sec = _safe_int(info.get("gameDuration"), 0)
+    end_result = str(info.get("endOfGameResult", ""))
+
+    game_start_utc = (
+        datetime.fromtimestamp(game_creation_ms / 1000.0, tz=UTC).isoformat()
+        if game_creation_ms > 0
+        else ""
+    )
+
+    raw_participants: list[dict[str, Any]] = list(info.get("participants", []) or [])
+    bans = _extract_bans(info.get("teams", []) or [])
+    ban_rows = [
+        {
+            "match_id": match_id,
+            "platform": platform,
+            "patch": patch,
+            "queue_id": queue_id,
+            "pick_turn": turn,
+            "champion_id": cid,
+        }
+        for turn, cid in bans
+    ]
+
+    # Group by subteam_id to compute partner links and duo-level metrics
+    by_subteam: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for p in raw_participants:
+        st_id = _safe_int(p.get("playerSubteamId"), 0)
+        by_subteam[st_id].append(p)
+
+    valid_subteams = [k for k in by_subteam if k > 0]
+    is_valid = (
+        game_duration_sec >= min_valid_duration
+        and len(raw_participants) >= 8
+        and end_result != "Abort_Unexpected"
+    )
+
+    match_row = {
+        "match_id": match_id,
+        "platform": platform,
+        "patch": patch,
+        "game_version": game_version,
+        "queue_id": queue_id,
+        "game_mode": game_mode,
+        "map_id": map_id,
+        "game_creation_ms": game_creation_ms,
+        "game_start_utc": game_start_utc,
+        "game_duration_sec": game_duration_sec,
+        "end_of_game_result": end_result,
+        "participant_count": len(raw_participants),
+        "subteam_count": len(valid_subteams),
+        "is_valid_match": is_valid,
+        "bans_json": json.dumps([cid for _, cid in bans]),
+    }
+
+    # Build subteam rows & partner lookup
+    partner_by_pid: dict[int, tuple[int, str]] = {}
+    subteam_rows: list[dict[str, Any]] = []
+    for st_id, members in sorted(by_subteam.items()):
+        if st_id <= 0:
+            continue
+        if len(members) == 2:
+            m0, m1 = members[0], members[1]
+            p0_id = _safe_int(m0.get("participantId"), 0)
+            p1_id = _safe_int(m1.get("participantId"), 0)
+            partner_by_pid[p0_id] = (
+                _safe_int(m1.get("championId"), 0),
+                str(m1.get("puuid", "")),
+            )
+            partner_by_pid[p1_id] = (
+                _safe_int(m0.get("championId"), 0),
+                str(m0.get("puuid", "")),
+            )
+
+        sorted_members = sorted(members, key=lambda x: _safe_int(x.get("championId"), 0))
+        c1 = _safe_int(sorted_members[0].get("championId"), 0) if len(sorted_members) >= 1 else 0
+        c2 = _safe_int(sorted_members[1].get("championId"), 0) if len(sorted_members) >= 2 else 0
+        puuid1 = str(sorted_members[0].get("puuid", "")) if len(sorted_members) >= 1 else ""
+        puuid2 = str(sorted_members[1].get("puuid", "")) if len(sorted_members) >= 2 else ""
+        placement = _extract_placement(members[0])
+
+        subteam_rows.append(
+            {
+                "match_id": match_id,
+                "platform": platform,
+                "patch": patch,
+                "queue_id": queue_id,
+                "game_creation_ms": game_creation_ms,
+                "subteam_id": st_id,
+                "placement": placement,
+                "is_top1": placement == 1,
+                "is_top2": 1 <= placement <= 2,
+                "is_top4": 1 <= placement <= 4,
+                "champion_id_1": c1,
+                "champion_id_2": c2,
+                "duo_key": f"{c1}_{c2}",
+                "puuid_1": puuid1,
+                "puuid_2": puuid2,
+                "team_kills": sum(_safe_int(m.get("kills"), 0) for m in members),
+                "team_deaths": sum(_safe_int(m.get("deaths"), 0) for m in members),
+                "team_assists": sum(_safe_int(m.get("assists"), 0) for m in members),
+                "team_damage_to_champions": sum(
+                    _safe_int(m.get("totalDamageDealtToChampions"), 0) for m in members
+                ),
+                "team_damage_taken": sum(
+                    _safe_int(m.get("totalDamageTaken"), 0) for m in members
+                ),
+                "team_gold_earned": sum(_safe_int(m.get("goldEarned"), 0) for m in members),
+            }
+        )
+
+    # Build participant + exploded augment & item rows
+    participant_rows: list[dict[str, Any]] = []
+    augment_rows: list[dict[str, Any]] = []
+    item_rows: list[dict[str, Any]] = []
+
+    for p in raw_participants:
+        pid = _safe_int(p.get("participantId"), 0)
+        puuid = str(p.get("puuid", ""))
+        gname = str(p.get("riotIdGameName", "") or "")
+        gtag = str(p.get("riotIdTagline", "") or "")
+        riot_id = f"{gname}#{gtag}" if (gname and gtag) else gname
+
+        champ_id = _safe_int(p.get("championId"), 0)
+        st_id = _safe_int(p.get("playerSubteamId"), 0)
+        placement = _extract_placement(p)
+        is_top1 = placement == 1
+        is_top2 = 1 <= placement <= 2
+        is_top4 = 1 <= placement <= 4
+        partner_cid, partner_puuid = partner_by_pid.get(pid, (0, ""))
+
+        augs = _extract_augments(p)
+        items = _extract_items(p)
+
+        # Normalize missions safely (handles Riot's int/float/PascalCase discrepancies)
+        raw_missions = p.get("missions")
+        if isinstance(raw_missions, dict):
+            missions_norm = {k.lower(): _safe_float(v, 0.0) for k, v in raw_missions.items()}
+        else:
+            missions_norm = {
+                f"playerscore{i}": _safe_float(p.get(f"playerScore{i}"), 0.0)
+                for i in range(12)
+                if p.get(f"playerScore{i}") is not None
+            }
+
+        raw_challenges = p.get("challenges")
+        challenges_json = (
+            json.dumps(raw_challenges, ensure_ascii=False)
+            if isinstance(raw_challenges, dict)
+            else "{}"
+        )
+
+        participant_rows.append(
+            {
+                "match_id": match_id,
+                "participant_id": pid,
+                "platform": platform,
+                "patch": patch,
+                "queue_id": queue_id,
+                "game_creation_ms": game_creation_ms,
+                "puuid": puuid,
+                "riot_id": riot_id,
+                "champion_id": champ_id,
+                "champion_name": str(p.get("championName", "")),
+                "champ_level": _safe_int(p.get("champLevel"), 0),
+                "subteam_id": st_id,
+                "placement": placement,
+                "win": bool(p.get("win", is_top4)),
+                "is_top1": is_top1,
+                "is_top2": is_top2,
+                "is_top4": is_top4,
+                "partner_champion_id": partner_cid,
+                "partner_puuid": partner_puuid,
+                "kills": _safe_int(p.get("kills"), 0),
+                "deaths": _safe_int(p.get("deaths"), 0),
+                "assists": _safe_int(p.get("assists"), 0),
+                "gold_earned": _safe_int(p.get("goldEarned"), 0),
+                "gold_spent": _safe_int(p.get("goldSpent"), 0),
+                "damage_to_champions": _safe_int(p.get("totalDamageDealtToChampions"), 0),
+                "physical_damage_to_champions": _safe_int(
+                    p.get("physicalDamageDealtToChampions"), 0
+                ),
+                "magic_damage_to_champions": _safe_int(p.get("magicDamageDealtToChampions"), 0),
+                "true_damage_to_champions": _safe_int(p.get("trueDamageDealtToChampions"), 0),
+                "damage_taken": _safe_int(p.get("totalDamageTaken"), 0),
+                "damage_self_mitigated": _safe_int(p.get("damageSelfMitigated"), 0),
+                "total_heal": _safe_int(p.get("totalHeal"), 0),
+                "heals_on_teammates": _safe_int(p.get("totalHealsOnTeammates"), 0),
+                "shielded_on_teammates": _safe_int(p.get("totalDamageShieldedOnTeammates"), 0),
+                "time_ccing_others": _safe_int(p.get("timeCCingOthers"), 0),
+                "time_played_sec": _safe_int(p.get("timePlayed"), game_duration_sec),
+                "time_spent_dead": _safe_int(p.get("totalTimeSpentDead"), 0),
+                "double_kills": _safe_int(p.get("doubleKills"), 0),
+                "triple_kills": _safe_int(p.get("tripleKills"), 0),
+                "quadra_kills": _safe_int(p.get("quadraKills"), 0),
+                "penta_kills": _safe_int(p.get("pentaKills"), 0),
+                "augment_1": augs[0],
+                "augment_2": augs[1],
+                "augment_3": augs[2],
+                "augment_4": augs[3],
+                "augment_5": augs[4],
+                "augment_6": augs[5],
+                "item_0": items[0],
+                "item_1": items[1],
+                "item_2": items[2],
+                "item_3": items[3],
+                "item_4": items[4],
+                "item_5": items[5],
+                "item_6": items[6],
+                "summoner_1_id": _safe_int(p.get("summoner1Id"), 0),
+                "summoner_2_id": _safe_int(p.get("summoner2Id"), 0),
+                "missions_json": json.dumps(missions_norm),
+                "challenges_json": challenges_json,
+            }
+        )
+
+        for slot_idx, aug_id in enumerate(augs, start=1):
+            if aug_id > 0:
+                augment_rows.append(
+                    {
+                        "match_id": match_id,
+                        "participant_id": pid,
+                        "platform": platform,
+                        "patch": patch,
+                        "queue_id": queue_id,
+                        "puuid": puuid,
+                        "champion_id": champ_id,
+                        "subteam_id": st_id,
+                        "placement": placement,
+                        "is_top1": is_top1,
+                        "is_top4": is_top4,
+                        "augment_slot": slot_idx,
+                        "augment_id": aug_id,
+                    }
+                )
+
+        for slot_idx, item_id in enumerate(items):
+            if item_id > 0:
+                item_rows.append(
+                    {
+                        "match_id": match_id,
+                        "participant_id": pid,
+                        "platform": platform,
+                        "patch": patch,
+                        "queue_id": queue_id,
+                        "puuid": puuid,
+                        "champion_id": champ_id,
+                        "subteam_id": st_id,
+                        "placement": placement,
+                        "is_top1": is_top1,
+                        "is_top4": is_top4,
+                        "item_slot": slot_idx,
+                        "item_id": item_id,
+                    }
+                )
+
+    return match_row, ban_rows, subteam_rows, participant_rows, augment_rows, item_rows
+
+
+class ArenaETL:
+    """Idempotent Bronze -> Silver ETL processor partitioned by patch."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+
+    def build_silver(self, target_patch: str | None = None) -> ETLResult:
+        self.settings.ensure_data_dirs()
+        shards = find_raw_shards(self.settings.raw_dir_path, patch=target_patch)
+        result = ETLResult(shards_read=len(shards))
+        if not shards:
+            return result
+
+        # Accumulate per patch with match_id deduplication
+        seen_match_ids: set[str] = set()
+        matches_by_patch: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        bans_by_patch: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        subteams_by_patch: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        participants_by_patch: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        augments_by_patch: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        items_by_patch: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+        min_dur = self.settings.arena.min_valid_duration_seconds
+
+        for shard_path in shards:
+            for payload in iter_raw_shard(shard_path):
+                mid = str((payload.get("metadata") or {}).get("matchId", ""))
+                if not mid:
+                    continue
+                if mid in seen_match_ids:
+                    result.duplicates_skipped += 1
+                    continue
+                seen_match_ids.add(mid)
+
+                m_row, b_rows, st_rows, p_rows, a_rows, i_rows = parse_arena_match(
+                    payload, min_valid_duration=min_dur
+                )
+                patch = m_row["patch"]
+                matches_by_patch[patch].append(m_row)
+                bans_by_patch[patch].extend(b_rows)
+                subteams_by_patch[patch].extend(st_rows)
+                participants_by_patch[patch].extend(p_rows)
+                augments_by_patch[patch].extend(a_rows)
+                items_by_patch[patch].extend(i_rows)
+
+        for patch in sorted(matches_by_patch):
+            self._write_partition(
+                "fact_arena_matches", patch, matches_by_patch[patch], MATCHES_SCHEMA
+            )
+            self._write_partition("fact_arena_bans", patch, bans_by_patch[patch], BANS_SCHEMA)
+            self._write_partition(
+                "fact_arena_subteams", patch, subteams_by_patch[patch], SUBTEAMS_SCHEMA
+            )
+            self._write_partition(
+                "fact_arena_participants", patch, participants_by_patch[patch], PARTICIPANTS_SCHEMA
+            )
+            self._write_partition(
+                "fact_arena_participant_augments",
+                patch,
+                augments_by_patch[patch],
+                PARTICIPANT_AUGMENTS_SCHEMA,
+            )
+            self._write_partition(
+                "fact_arena_participant_items",
+                patch,
+                items_by_patch[patch],
+                PARTICIPANT_ITEMS_SCHEMA,
+            )
+            result.patches_written.append(patch)
+            result.matches_written += len(matches_by_patch[patch])
+            result.bans_written += len(bans_by_patch[patch])
+            result.subteams_written += len(subteams_by_patch[patch])
+            result.participants_written += len(participants_by_patch[patch])
+            result.augments_rows_written += len(augments_by_patch[patch])
+            result.items_rows_written += len(items_by_patch[patch])
+
+        return result
+
+    def _write_partition(
+        self,
+        table_name: str,
+        patch: str,
+        rows: list[dict[str, Any]],
+        schema: pa.Schema,
+    ) -> Path:
+        out_dir = self.settings.silver_dir_path / table_name / f"patch={patch}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / "data.parquet"
+        table = pa.Table.from_pylist(rows, schema=schema)
+        pq.write_table(table, out_path, compression="zstd")
+        return out_path
