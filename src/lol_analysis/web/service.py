@@ -1,0 +1,1079 @@
+"""Thread-safe DuckDB + Riot API query service for the Riot-compliant Arena Web Demo.
+
+Strict Riot Games Developer Policy compliance:
+- Champion & duo meta stats are allowed and exposed.
+- Single-match personal history (including the augments/items chosen in that specific game)
+  is allowed and exposed for player match review.
+- Augment & Arena-item win rates, average placements, or statistical tier lists are
+  STRICTLY EXCLUDED from all public web API responses.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+from collections import defaultdict
+from typing import Any
+
+import duckdb
+
+from lol_analysis.clients.riot_api import (
+    RiotAPIError,
+    RiotAuthError,
+    RiotClient,
+    RiotNotFoundError,
+)
+from lol_analysis.config import PLATFORM_TO_REGIONAL, Settings, platform_to_regional
+from lol_analysis.etl.arena_etl import parse_arena_match
+from lol_analysis.static_data.sync import DDRAGON_BASE
+
+logger = logging.getLogger(__name__)
+
+CDRAGON_PLUGIN_DEFAULT = (
+    "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/"
+)
+CDRAGON_GAME_BASE = "https://raw.communitydragon.org/latest/game/"
+
+SILVER_WEB_TABLES = [
+    "dim_champions",
+    "dim_items",
+    "dim_augments",
+    "dim_queues",
+    "dim_summoner_spells",
+    "fact_arena_matches",
+    "fact_arena_bans",
+    "fact_arena_subteams",
+    "fact_arena_participants",
+]
+
+
+def build_champion_icon_url(ddragon_version: str, champion_key: str) -> str:
+    if not champion_key:
+        return ""
+    return f"{DDRAGON_BASE}/cdn/{ddragon_version}/img/champion/{champion_key}.png"
+
+
+def build_cdragon_asset_url(raw_path: str | None) -> str:
+    """Convert CDragon icon paths into browser-loadable HTTPS URLs."""
+    if not raw_path:
+        return ""
+    path = raw_path.strip()
+    if path.startswith("http://") or path.startswith("https://"):
+        return path
+    lower = path.lower()
+    prefix = "/lol-game-data/assets/"
+    if lower.startswith(prefix):
+        return f"{CDRAGON_PLUGIN_DEFAULT}{lower[len(prefix):]}"
+    if lower.startswith("assets/"):
+        return f"{CDRAGON_GAME_BASE}{lower}"
+    if lower.startswith("/assets/"):
+        return f"{CDRAGON_GAME_BASE}{lower[1:]}"
+    return ""
+
+
+def _read_ddragon_version_for_patch(settings: Settings, patch: str) -> str:
+    manifest_path = settings.static_dir_path / "raw" / patch / "manifest.json"
+    if manifest_path.exists():
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            ver = str(data.get("ddragon_version", "")).strip()
+            if ver:
+                return ver
+        except Exception:
+            pass
+    return f"{patch}.1" if "." in patch else "16.23.1"
+
+
+class _TTLCache:
+    def __init__(self, ttl_seconds: int = 600, max_entries: int = 256) -> None:
+        self._ttl = ttl_seconds
+        self._max = max_entries
+        self._data: dict[str, tuple[float, Any]] = {}
+        self._lock = threading.Lock()
+
+    def get(self, key: str) -> Any | None:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._data.get(key)
+            if entry is None:
+                return None
+            expires_at, value = entry
+            if now >= expires_at:
+                self._data.pop(key, None)
+                return None
+            return value
+
+    def set(self, key: str, value: Any) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if len(self._data) >= self._max:
+                oldest_key = min(self._data, key=lambda k: self._data[k][0])
+                self._data.pop(oldest_key, None)
+            self._data[key] = (now + self._ttl, value)
+
+
+class ArenaWebService:
+    """Read-only analytical & live-review service backed by in-memory DuckDB over Silver Parquets."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        riot_client_factory: Any | None = None,
+    ) -> None:
+        self.settings = settings
+        self._riot_client_factory = riot_client_factory
+        self._lock = threading.RLock()
+        self._conn = duckdb.connect(":memory:")
+        self._views: set[str] = set()
+        self._player_cache = _TTLCache(ttl_seconds=settings.web.player_cache_ttl_seconds)
+        self._live_match_cache = _TTLCache(
+            ttl_seconds=max(settings.web.player_cache_ttl_seconds, 1800),
+            max_entries=512,
+        )
+        self.reload_views()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def reload_views(self) -> list[str]:
+        """Register in-memory views over Silver Parquet files (no lock conflict with crawler)."""
+        with self._lock:
+            registered: set[str] = set()
+            for tbl in SILVER_WEB_TABLES:
+                tbl_dir = self.settings.silver_dir_path / tbl
+                if not tbl_dir.exists() or not any(tbl_dir.rglob("*.parquet")):
+                    continue
+                glob_expr = (tbl_dir / "**" / "*.parquet").as_posix()
+                self._conn.execute(
+                    f"""
+                    CREATE OR REPLACE VIEW {tbl} AS
+                    SELECT * FROM read_parquet('{glob_expr}', hive_partitioning = true, union_by_name = true)
+                    """
+                )
+                registered.add(tbl)
+            self._views = registered
+            return sorted(registered)
+
+    def _query_dicts(self, sql: str, params: list[Any] | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            cur = self._conn.execute(sql, params or [])
+            cols = [desc[0] for desc in (cur.description or [])]
+            return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
+
+    def _list_patches(self) -> tuple[list[str], list[str]]:
+        match_patches: list[str] = []
+        static_patches: list[str] = []
+        if "fact_arena_matches" in self._views:
+            rows = self._query_dicts(
+                "SELECT DISTINCT patch FROM fact_arena_matches ORDER BY patch DESC"
+            )
+            match_patches = [str(r["patch"]) for r in rows]
+        if "dim_champions" in self._views:
+            rows = self._query_dicts("SELECT DISTINCT patch FROM dim_champions ORDER BY patch DESC")
+            static_patches = [str(r["patch"]) for r in rows]
+        return match_patches, static_patches
+
+    def _resolve_static_patch(self, preferred_patch: str | None) -> str:
+        match_patches, static_patches = self._list_patches()
+        if preferred_patch and preferred_patch in static_patches:
+            return preferred_patch
+        if match_patches and match_patches[0] in static_patches:
+            return match_patches[0]
+        if static_patches:
+            return static_patches[0]
+        return preferred_patch or "16.23"
+
+    def _load_static_lookups(
+        self, patch: str
+    ) -> tuple[str, dict[int, dict[str, Any]], dict[int, dict[str, Any]], dict[int, dict[str, Any]]]:
+        resolved_patch = self._resolve_static_patch(patch)
+        dd_ver = _read_ddragon_version_for_patch(self.settings, resolved_patch)
+        champs: dict[int, dict[str, Any]] = {}
+        augs: dict[int, dict[str, Any]] = {}
+        items: dict[int, dict[str, Any]] = {}
+
+        if "dim_champions" in self._views:
+            for r in self._query_dicts(
+                "SELECT champion_id, champion_key, name_zh, name_en FROM dim_champions WHERE patch = ?",
+                [resolved_patch],
+            ):
+                cid = int(r["champion_id"])
+                champs[cid] = {
+                    "champion_id": cid,
+                    "champion_key": r["champion_key"],
+                    "name_zh": r["name_zh"],
+                    "name_en": r["name_en"],
+                    "icon_url": build_champion_icon_url(dd_ver, str(r["champion_key"])),
+                }
+
+        if "dim_augments" in self._views:
+            for r in self._query_dicts(
+                """
+                SELECT augment_id, name_zh, name_en, rarity, rarity_zh, desc_zh, icon_small, icon_large
+                FROM dim_augments
+                WHERE patch = ?
+                """,
+                [resolved_patch],
+            ):
+                aid = int(r["augment_id"])
+                augs[aid] = {
+                    "augment_id": aid,
+                    "name_zh": r["name_zh"] or r["name_en"] or str(aid),
+                    "name_en": r["name_en"] or "",
+                    "rarity": r["rarity"],
+                    "rarity_zh": r["rarity_zh"],
+                    "desc_zh": r["desc_zh"] or "",
+                    "icon_url": build_cdragon_asset_url(r["icon_small"] or r["icon_large"]),
+                }
+
+        if "dim_items" in self._views:
+            for r in self._query_dicts(
+                """
+                SELECT item_id, name_zh, name_en, item_category, price_total, description_plain, icon_path
+                FROM dim_items
+                WHERE patch = ?
+                """,
+                [resolved_patch],
+            ):
+                iid = int(r["item_id"])
+                icon = build_cdragon_asset_url(r["icon_path"])
+                if not icon and r["icon_path"]:
+                    icon = f"{DDRAGON_BASE}/cdn/{dd_ver}/img/item/{r['icon_path']}"
+                items[iid] = {
+                    "item_id": iid,
+                    "name_zh": r["name_zh"] or r["name_en"] or str(iid),
+                    "name_en": r["name_en"] or "",
+                    "item_category": r["item_category"],
+                    "price_total": int(r["price_total"] or 0),
+                    "description_plain": r["description_plain"] or "",
+                    "icon_url": icon,
+                }
+
+        return dd_ver, champs, augs, items
+
+    # --- Public Compliant Read Methods ---
+
+    def get_health(self) -> dict[str, Any]:
+        match_patches, static_patches = self._list_patches()
+        total_matches = 0
+        if "fact_arena_matches" in self._views:
+            rows = self._query_dicts("SELECT COUNT(*) AS cnt FROM fact_arena_matches")
+            total_matches = int(rows[0]["cnt"]) if rows else 0
+        return {
+            "status": "ok",
+            "app_name": self.settings.web.app_name,
+            "match_patches": match_patches,
+            "static_patches": static_patches,
+            "matches_indexed": total_matches,
+            "riot_api_configured": self.settings.try_load_api_key() is not None,
+            "riot_txt_configured": self.settings.load_riot_txt() is not None,
+        }
+
+    def get_overview(self) -> dict[str, Any]:
+        match_patches, static_patches = self._list_patches()
+        default_patch = match_patches[0] if match_patches else (static_patches[0] if static_patches else "")
+        dd_ver = _read_ddragon_version_for_patch(self.settings, default_patch or "16.23")
+
+        totals = {
+            "total_matches": 0,
+            "valid_matches": 0,
+            "unique_players": 0,
+            "champions_cataloged": 0,
+            "augments_cataloged": 0,
+            "arena_items_cataloged": 0,
+        }
+        patch_breakdown: list[dict[str, Any]] = []
+        sample_players: list[dict[str, Any]] = []
+
+        if "fact_arena_matches" in self._views:
+            patch_breakdown = self._query_dicts(
+                """
+                SELECT
+                    patch,
+                    platform,
+                    COUNT(*) AS total_matches,
+                    SUM(CASE WHEN is_valid_match THEN 1 ELSE 0 END) AS valid_matches,
+                    ROUND(AVG(game_duration_sec) / 60.0, 1) AS avg_duration_min
+                FROM fact_arena_matches
+                GROUP BY patch, platform
+                ORDER BY patch DESC, total_matches DESC
+                """
+            )
+            totals["total_matches"] = sum(int(r["total_matches"]) for r in patch_breakdown)
+            totals["valid_matches"] = sum(int(r["valid_matches"]) for r in patch_breakdown)
+
+        if "fact_arena_participants" in self._views:
+            p_cnt = self._query_dicts(
+                "SELECT COUNT(DISTINCT puuid) AS cnt FROM fact_arena_participants WHERE puuid != ''"
+            )
+            totals["unique_players"] = int(p_cnt[0]["cnt"]) if p_cnt else 0
+            sample_players = self._query_dicts(
+                """
+                SELECT
+                    riot_id,
+                    platform,
+                    COUNT(*) AS games,
+                    ROUND(AVG(placement), 2) AS avg_placement
+                FROM fact_arena_participants
+                WHERE riot_id LIKE '%#%'
+                GROUP BY riot_id, platform
+                ORDER BY games DESC, avg_placement ASC
+                LIMIT 8
+                """
+            )
+
+        static_ref_patch = self._resolve_static_patch(default_patch)
+        if "dim_champions" in self._views:
+            r = self._query_dicts(
+                "SELECT COUNT(*) AS cnt FROM dim_champions WHERE patch = ?", [static_ref_patch]
+            )
+            totals["champions_cataloged"] = int(r[0]["cnt"]) if r else 0
+        if "dim_augments" in self._views:
+            r = self._query_dicts(
+                "SELECT COUNT(*) AS cnt FROM dim_augments WHERE patch = ? AND in_arena_core = TRUE",
+                [static_ref_patch],
+            )
+            totals["augments_cataloged"] = int(r[0]["cnt"]) if r else 0
+        if "dim_items" in self._views:
+            r = self._query_dicts(
+                "SELECT COUNT(*) AS cnt FROM dim_items WHERE patch = ? AND is_arena_item = TRUE",
+                [static_ref_patch],
+            )
+            totals["arena_items_cataloged"] = int(r[0]["cnt"]) if r else 0
+
+        return {
+            "app_name": self.settings.web.app_name,
+            "default_patch": default_patch,
+            "match_patches": match_patches,
+            "static_patches": static_patches,
+            "ddragon_version": dd_ver,
+            "platforms": sorted(PLATFORM_TO_REGIONAL.keys()),
+            "riot_api_configured": self.settings.try_load_api_key() is not None,
+            "totals": totals,
+            "patch_breakdown": patch_breakdown,
+            "sample_players": sample_players,
+        }
+
+    def get_champion_stats(
+        self,
+        *,
+        patch: str | None = None,
+        min_games: int = 1,
+        search: str = "",
+        sort_by: str = "avg_placement",
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        if not {"fact_arena_matches", "fact_arena_participants"}.issubset(self._views):
+            return {"patch": patch or "", "total_matches": 0, "items": []}
+
+        match_patches, _ = self._list_patches()
+        selected_patch = patch or (match_patches[0] if match_patches else "")
+        dd_ver = _read_ddragon_version_for_patch(self.settings, selected_patch or "16.23")
+
+        where_patch = "AND p.patch = ?" if selected_patch else ""
+        params: list[Any] = [selected_patch] if selected_patch else []
+
+        total_m_rows = self._query_dicts(
+            f"SELECT COUNT(*) AS cnt FROM fact_arena_matches WHERE is_valid_match = TRUE {'AND patch = ?' if selected_patch else ''}",
+            params,
+        )
+        total_matches = int(total_m_rows[0]["cnt"]) if total_m_rows else 0
+
+        champ_join = (
+            "LEFT JOIN dim_champions dc ON p.patch = dc.patch AND p.champion_id = dc.champion_id"
+            if "dim_champions" in self._views
+            else ""
+        )
+        ban_cte = (
+            f"""
+            ban_agg AS (
+                SELECT
+                    b.champion_id,
+                    COUNT(DISTINCT b.match_id) AS matches_banned,
+                    COUNT(*) AS ban_votes
+                FROM fact_arena_bans b
+                INNER JOIN fact_arena_matches m ON b.match_id = m.match_id
+                WHERE m.is_valid_match = TRUE {'AND b.patch = ?' if selected_patch else ''}
+                GROUP BY b.champion_id
+            ),
+            """
+            if "fact_arena_bans" in self._views
+            else "ban_agg AS (SELECT CAST(NULL AS INTEGER) AS champion_id, 0 AS matches_banned, 0 AS ban_votes WHERE FALSE),"
+        )
+        sql_params = ([selected_patch] if (selected_patch and "fact_arena_bans" in self._views) else []) + params
+
+        sort_map = {
+            "avg_placement": "avg_placement ASC, games DESC",
+            "top1_rate": "top1_rate DESC, games DESC",
+            "top4_rate": "top4_rate DESC, games DESC",
+            "games": "games DESC, avg_placement ASC",
+            "ban_rate": "ban_rate DESC, games DESC",
+            "avg_damage": "avg_damage DESC, games DESC",
+        }
+        order_clause = sort_map.get(sort_by, sort_map["avg_placement"])
+
+        name_zh_expr = "COALESCE(dc.name_zh, p.champion_name)" if "dim_champions" in self._views else "p.champion_name"
+        name_en_expr = "COALESCE(dc.name_en, p.champion_name)" if "dim_champions" in self._views else "p.champion_name"
+        key_expr = "COALESCE(dc.champion_key, p.champion_name)" if "dim_champions" in self._views else "p.champion_name"
+
+        rows = self._query_dicts(
+            f"""
+            WITH {ban_cte}
+            champ_agg AS (
+                SELECT
+                    p.champion_id,
+                    ANY_VALUE({key_expr}) AS champion_key,
+                    ANY_VALUE({name_zh_expr}) AS name_zh,
+                    ANY_VALUE({name_en_expr}) AS name_en,
+                    COUNT(*) AS games,
+                    ROUND(AVG(p.placement), 2) AS avg_placement,
+                    ROUND(AVG(CASE WHEN p.is_top1 THEN 1.0 ELSE 0.0 END), 4) AS top1_rate,
+                    ROUND(AVG(CASE WHEN p.is_top4 THEN 1.0 ELSE 0.0 END), 4) AS top4_rate,
+                    ROUND(AVG(p.kills), 1) AS avg_kills,
+                    ROUND(AVG(p.deaths), 1) AS avg_deaths,
+                    ROUND(AVG(p.assists), 1) AS avg_assists,
+                    ROUND(AVG(p.damage_to_champions), 0) AS avg_damage
+                FROM fact_arena_participants p
+                INNER JOIN fact_arena_matches m ON p.match_id = m.match_id
+                {champ_join}
+                WHERE m.is_valid_match = TRUE AND p.placement > 0 {where_patch}
+                GROUP BY p.champion_id
+            )
+            SELECT
+                c.*,
+                COALESCE(b.matches_banned, 0) AS matches_banned,
+                COALESCE(b.ban_votes, 0) AS ban_votes,
+                ROUND(COALESCE(b.matches_banned, 0) * 1.0 / NULLIF({max(total_matches, 1)}, 0), 4) AS ban_rate
+            FROM champ_agg c
+            LEFT JOIN ban_agg b ON c.champion_id = b.champion_id
+            WHERE c.games >= ?
+            ORDER BY {order_clause}
+            LIMIT ?
+            """,
+            [*sql_params, max(1, min_games), max(1, min(limit, 300))],
+        )
+
+        q = search.strip().lower()
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            if q and q not in str(r["name_zh"]).lower() and q not in str(r["name_en"]).lower():
+                continue
+            r["icon_url"] = build_champion_icon_url(dd_ver, str(r["champion_key"]))
+            items.append(r)
+
+        return {"patch": selected_patch, "total_matches": total_matches, "items": items}
+
+    def get_duo_stats(
+        self,
+        *,
+        patch: str | None = None,
+        min_games: int = 1,
+        search: str = "",
+        limit: int = 60,
+    ) -> dict[str, Any]:
+        if not {"fact_arena_matches", "fact_arena_subteams"}.issubset(self._views):
+            return {"patch": patch or "", "items": []}
+
+        match_patches, _ = self._list_patches()
+        selected_patch = patch or (match_patches[0] if match_patches else "")
+        dd_ver = _read_ddragon_version_for_patch(self.settings, selected_patch or "16.23")
+
+        where_patch = "AND s.patch = ?" if selected_patch else ""
+        params: list[Any] = [selected_patch] if selected_patch else []
+
+        has_dim = "dim_champions" in self._views
+        duo_join = (
+            """
+            LEFT JOIN dim_champions dc1 ON s.patch = dc1.patch AND s.champion_id_1 = dc1.champion_id
+            LEFT JOIN dim_champions dc2 ON s.patch = dc2.patch AND s.champion_id_2 = dc2.champion_id
+            """
+            if has_dim
+            else ""
+        )
+        rows = self._query_dicts(
+            f"""
+            SELECT
+                s.duo_key,
+                s.champion_id_1,
+                s.champion_id_2,
+                ANY_VALUE({'COALESCE(dc1.champion_key, \'\')' if has_dim else '\'\''}) AS key_1,
+                ANY_VALUE({'COALESCE(dc2.champion_key, \'\')' if has_dim else '\'\''}) AS key_2,
+                ANY_VALUE({'COALESCE(dc1.name_zh, CAST(s.champion_id_1 AS VARCHAR))' if has_dim else 'CAST(s.champion_id_1 AS VARCHAR)'}) AS champ_1_zh,
+                ANY_VALUE({'COALESCE(dc2.name_zh, CAST(s.champion_id_2 AS VARCHAR))' if has_dim else 'CAST(s.champion_id_2 AS VARCHAR)'}) AS champ_2_zh,
+                ANY_VALUE({'COALESCE(dc1.name_en, \'\')' if has_dim else '\'\''}) AS champ_1_en,
+                ANY_VALUE({'COALESCE(dc2.name_en, \'\')' if has_dim else '\'\''}) AS champ_2_en,
+                COUNT(*) AS games,
+                ROUND(AVG(s.placement), 2) AS avg_placement,
+                ROUND(AVG(CASE WHEN s.is_top1 THEN 1.0 ELSE 0.0 END), 4) AS top1_rate,
+                ROUND(AVG(CASE WHEN s.is_top4 THEN 1.0 ELSE 0.0 END), 4) AS top4_rate,
+                ROUND(AVG(s.team_damage_to_champions), 0) AS avg_team_damage
+            FROM fact_arena_subteams s
+            INNER JOIN fact_arena_matches m ON s.match_id = m.match_id
+            {duo_join}
+            WHERE m.is_valid_match = TRUE AND s.placement > 0 {where_patch}
+            GROUP BY s.duo_key, s.champion_id_1, s.champion_id_2
+            HAVING COUNT(*) >= ?
+            ORDER BY games DESC, avg_placement ASC
+            LIMIT ?
+            """,
+            [*params, max(1, min_games), max(1, min(limit, 200))],
+        )
+
+        q = search.strip().lower()
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            haystack = f"{r['champ_1_zh']} {r['champ_2_zh']} {r['champ_1_en']} {r['champ_2_en']}".lower()
+            if q and q not in haystack:
+                continue
+            r["icon_1_url"] = build_champion_icon_url(dd_ver, str(r["key_1"]))
+            r["icon_2_url"] = build_champion_icon_url(dd_ver, str(r["key_2"]))
+            items.append(r)
+
+        return {"patch": selected_patch, "items": items}
+
+    def get_codex_augments(
+        self,
+        *,
+        patch: str | None = None,
+        rarity: str = "",
+        arena_only: bool = True,
+        search: str = "",
+    ) -> dict[str, Any]:
+        """Pure Encyclopedia endpoint for Arena Augments — STRICTLY NO winrate/placement metrics."""
+        if "dim_augments" not in self._views:
+            return {"patch": patch or "", "items": []}
+
+        resolved_patch = self._resolve_static_patch(patch)
+        clauses = ["patch = ?"]
+        params: list[Any] = [resolved_patch]
+        if arena_only:
+            clauses.append("in_arena_core = TRUE")
+        if rarity:
+            clauses.append("rarity = ?")
+            params.append(rarity)
+
+        rows = self._query_dicts(
+            f"""
+            SELECT
+                augment_id,
+                api_name,
+                name_zh,
+                name_en,
+                rarity,
+                rarity_zh,
+                in_arena_core,
+                desc_zh,
+                desc_en,
+                icon_small,
+                icon_large
+            FROM dim_augments
+            WHERE {' AND '.join(clauses)}
+            ORDER BY
+                CASE rarity
+                    WHEN 'kPrismatic' THEN 1
+                    WHEN 'kGold' THEN 2
+                    WHEN 'kSilver' THEN 3
+                    ELSE 4
+                END,
+                name_zh ASC
+            """,
+            params,
+        )
+
+        q = search.strip().lower()
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            haystack = f"{r['name_zh']} {r['name_en']} {r['desc_zh']} {r['api_name']}".lower()
+            if q and q not in haystack:
+                continue
+            items.append(
+                {
+                    "augment_id": int(r["augment_id"]),
+                    "name_zh": r["name_zh"],
+                    "name_en": r["name_en"],
+                    "rarity": r["rarity"],
+                    "rarity_zh": r["rarity_zh"],
+                    "in_arena_core": bool(r["in_arena_core"]),
+                    "desc_zh": r["desc_zh"],
+                    "icon_url": build_cdragon_asset_url(r["icon_small"] or r["icon_large"]),
+                }
+            )
+        return {"patch": resolved_patch, "items": items}
+
+    def get_codex_items(
+        self,
+        *,
+        patch: str | None = None,
+        category: str = "prismatic",
+        search: str = "",
+    ) -> dict[str, Any]:
+        """Pure Encyclopedia endpoint for Arena Items — STRICTLY NO winrate/placement metrics."""
+        if "dim_items" not in self._views:
+            return {"patch": patch or "", "items": []}
+
+        resolved_patch = self._resolve_static_patch(patch)
+        dd_ver = _read_ddragon_version_for_patch(self.settings, resolved_patch)
+        clauses = ["patch = ?"]
+        params: list[Any] = [resolved_patch]
+        if category == "all_arena":
+            clauses.append("is_arena_item = TRUE")
+        elif category and category != "all":
+            clauses.append("item_category = ?")
+            params.append(category)
+
+        rows = self._query_dicts(
+            f"""
+            SELECT
+                item_id,
+                name_zh,
+                name_en,
+                item_category,
+                is_arena_item,
+                price_total,
+                description_plain,
+                icon_path
+            FROM dim_items
+            WHERE {' AND '.join(clauses)}
+            ORDER BY price_total DESC, item_id ASC
+            """,
+            params,
+        )
+
+        q = search.strip().lower()
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            haystack = f"{r['name_zh']} {r['name_en']} {r['description_plain']}".lower()
+            if q and q not in haystack:
+                continue
+            icon = build_cdragon_asset_url(r["icon_path"])
+            if not icon and r["icon_path"]:
+                icon = f"{DDRAGON_BASE}/cdn/{dd_ver}/img/item/{r['icon_path']}"
+            items.append(
+                {
+                    "item_id": int(r["item_id"]),
+                    "name_zh": r["name_zh"],
+                    "name_en": r["name_en"],
+                    "item_category": r["item_category"],
+                    "price_total": int(r["price_total"] or 0),
+                    "description_plain": r["description_plain"],
+                    "icon_url": icon,
+                }
+            )
+        return {"patch": resolved_patch, "items": items}
+
+    # --- Personal Match Review (Local Silver + Optional Live Riot API with TTL Cache) ---
+
+    def _enrich_participant(
+        self,
+        p: dict[str, Any],
+        champs: dict[int, dict[str, Any]],
+        augs: dict[int, dict[str, Any]],
+        items: dict[int, dict[str, Any]],
+        dd_ver: str,
+    ) -> dict[str, Any]:
+        cid = int(p["champion_id"])
+        c_info = champs.get(cid, {})
+        partner_cid = int(p.get("partner_champion_id") or 0)
+        partner_info = champs.get(partner_cid, {})
+
+        aug_list = []
+        for slot in range(1, 7):
+            aid = int(p.get(f"augment_{slot}") or 0)
+            if aid <= 0:
+                continue
+            a_info = augs.get(aid)
+            aug_list.append(
+                a_info
+                or {
+                    "augment_id": aid,
+                    "name_zh": f"强化 #{aid}",
+                    "name_en": "",
+                    "rarity": "unknown",
+                    "rarity_zh": "未知",
+                    "desc_zh": "",
+                    "icon_url": "",
+                }
+            )
+
+        item_list = []
+        for slot in range(6):  # exclude trinket slot 6
+            iid = int(p.get(f"item_{slot}") or 0)
+            if iid <= 0:
+                continue
+            i_info = items.get(iid)
+            item_list.append(
+                i_info
+                or {
+                    "item_id": iid,
+                    "name_zh": f"装备 #{iid}",
+                    "name_en": "",
+                    "item_category": "standard",
+                    "price_total": 0,
+                    "description_plain": "",
+                    "icon_url": f"{DDRAGON_BASE}/cdn/{dd_ver}/img/item/{iid}.png",
+                }
+            )
+
+        return {
+            "participant_id": int(p["participant_id"]),
+            "riot_id": p.get("riot_id") or "Unknown",
+            "champion_id": cid,
+            "champion_name_zh": c_info.get("name_zh") or p.get("champion_name") or str(cid),
+            "champion_icon_url": c_info.get("icon_url")
+            or build_champion_icon_url(dd_ver, str(p.get("champion_name", ""))),
+            "partner_champion_id": partner_cid,
+            "partner_name_zh": partner_info.get("name_zh") or (str(partner_cid) if partner_cid else ""),
+            "partner_icon_url": partner_info.get("icon_url", ""),
+            "subteam_id": int(p.get("subteam_id") or 0),
+            "placement": int(p.get("placement") or 0),
+            "is_top1": bool(p.get("is_top1")),
+            "is_top4": bool(p.get("is_top4")),
+            "kills": int(p.get("kills") or 0),
+            "deaths": int(p.get("deaths") or 0),
+            "assists": int(p.get("assists") or 0),
+            "damage_to_champions": int(p.get("damage_to_champions") or 0),
+            "damage_taken": int(p.get("damage_taken") or 0),
+            "total_heal": int(p.get("total_heal") or 0),
+            "heals_on_teammates": int(p.get("heals_on_teammates") or 0),
+            "shielded_on_teammates": int(p.get("shielded_on_teammates") or 0),
+            "gold_earned": int(p.get("gold_earned") or 0),
+            "time_played_sec": int(p.get("time_played_sec") or 0),
+            "augments": aug_list,
+            "items": item_list,
+        }
+
+    def _summarize_player_matches(
+        self,
+        riot_id: str,
+        platform: str,
+        source: str,
+        matches: list[dict[str, Any]],
+        notice: str = "",
+    ) -> dict[str, Any]:
+        total = len(matches)
+        valid_placements = [m["player"]["placement"] for m in matches if m["player"]["placement"] > 0]
+        avg_place = round(sum(valid_placements) / len(valid_placements), 2) if valid_placements else 0.0
+        top1 = sum(1 for m in matches if m["player"]["is_top1"])
+        top4 = sum(1 for m in matches if m["player"]["is_top4"])
+
+        champ_counts: dict[str, dict[str, Any]] = {}
+        for m in matches:
+            p = m["player"]
+            key = p["champion_name_zh"]
+            entry = champ_counts.setdefault(
+                key,
+                {
+                    "champion_name_zh": key,
+                    "icon_url": p["champion_icon_url"],
+                    "games": 0,
+                    "placements": [],
+                },
+            )
+            entry["games"] += 1
+            if p["placement"] > 0:
+                entry["placements"].append(p["placement"])
+
+        recent_champions = sorted(
+            [
+                {
+                    "champion_name_zh": v["champion_name_zh"],
+                    "icon_url": v["icon_url"],
+                    "games": v["games"],
+                    "avg_placement": round(sum(v["placements"]) / len(v["placements"]), 2)
+                    if v["placements"]
+                    else 0.0,
+                }
+                for v in champ_counts.values()
+            ],
+            key=lambda x: (-x["games"], x["avg_placement"]),
+        )[:5]
+
+        return {
+            "riot_id": riot_id,
+            "platform": platform,
+            "source": source,
+            "notice": notice,
+            "summary": {
+                "games": total,
+                "avg_placement": avg_place,
+                "top1_count": top1,
+                "top4_count": top4,
+                "top4_rate": round(top4 / total, 4) if total else 0.0,
+                "recent_champions": recent_champions,
+            },
+            "matches": matches,
+        }
+
+    def _search_player_local(self, riot_id: str, platform: str) -> dict[str, Any] | None:
+        if not {"fact_arena_matches", "fact_arena_participants"}.issubset(self._views):
+            return None
+
+        rows = self._query_dicts(
+            """
+            SELECT
+                p.*,
+                m.game_duration_sec,
+                m.game_start_utc,
+                m.participant_count
+            FROM fact_arena_participants p
+            INNER JOIN fact_arena_matches m ON p.match_id = m.match_id
+            WHERE LOWER(p.riot_id) = LOWER(?)
+              AND (? = '' OR LOWER(p.platform) = LOWER(?))
+            ORDER BY m.game_creation_ms DESC
+            LIMIT 20
+            """,
+            [riot_id.strip(), platform.strip(), platform.strip()],
+        )
+        if not rows:
+            return None
+
+        lookup_cache: dict[str, tuple[Any, ...]] = {}
+        match_cards: list[dict[str, Any]] = []
+        actual_riot_id = str(rows[0]["riot_id"])
+        actual_platform = str(rows[0]["platform"])
+
+        for r in rows:
+            patch = str(r["patch"])
+            if patch not in lookup_cache:
+                lookup_cache[patch] = self._load_static_lookups(patch)
+            dd_ver, champs, augs, items = lookup_cache[patch]
+            enriched = self._enrich_participant(r, champs, augs, items, dd_ver)
+            match_cards.append(
+                {
+                    "match_id": r["match_id"],
+                    "patch": patch,
+                    "queue_id": int(r["queue_id"] or 1700),
+                    "game_duration_sec": int(r["game_duration_sec"] or 0),
+                    "game_start_utc": r["game_start_utc"] or "",
+                    "participant_count": int(r["participant_count"] or 16),
+                    "player": enriched,
+                }
+            )
+
+        return self._summarize_player_matches(
+            actual_riot_id,
+            actual_platform,
+            source="local_cache",
+            matches=match_cards,
+        )
+
+    def _build_match_detail_from_parsed(
+        self,
+        match_row: dict[str, Any],
+        ban_rows: list[dict[str, Any]],
+        participant_rows: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        patch = str(match_row["patch"])
+        dd_ver, champs, augs, items = self._load_static_lookups(patch)
+
+        enriched_players = [
+            self._enrich_participant(p, champs, augs, items, dd_ver) for p in participant_rows
+        ]
+        by_subteam: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for ep in enriched_players:
+            by_subteam[ep["subteam_id"]].append(ep)
+
+        subteams = []
+        for st_id, members in by_subteam.items():
+            place = members[0]["placement"] if members else 99
+            subteams.append(
+                {
+                    "subteam_id": st_id,
+                    "placement": place,
+                    "is_top1": place == 1,
+                    "is_top4": 1 <= place <= 4,
+                    "members": members,
+                }
+            )
+        subteams.sort(key=lambda x: (x["placement"] if x["placement"] > 0 else 99, x["subteam_id"]))
+
+        bans = []
+        for b in ban_rows:
+            cid = int(b["champion_id"])
+            c_info = champs.get(cid, {})
+            bans.append(
+                {
+                    "champion_id": cid,
+                    "name_zh": c_info.get("name_zh", str(cid)),
+                    "icon_url": c_info.get("icon_url", ""),
+                }
+            )
+
+        return {
+            "match_id": match_row["match_id"],
+            "platform": match_row["platform"],
+            "patch": patch,
+            "queue_id": int(match_row["queue_id"] or 1700),
+            "game_duration_sec": int(match_row["game_duration_sec"] or 0),
+            "game_start_utc": match_row.get("game_start_utc", ""),
+            "participant_count": int(match_row.get("participant_count") or len(enriched_players)),
+            "bans": bans,
+            "subteams": subteams,
+        }
+
+    def search_player_review(
+        self,
+        *,
+        riot_id: str,
+        platform: str = "kr",
+        mode: str = "auto",
+    ) -> dict[str, Any]:
+        cleaned = riot_id.strip()
+        if "#" not in cleaned:
+            raise ValueError("请输入完整 Riot ID（格式：玩家名#标签，例如 Faker#KR1）")
+
+        plat = platform.strip().lower()
+        platform_to_regional(plat)  # validates platform
+
+        if mode == "local":
+            local = self._search_player_local(cleaned, plat)
+            if local:
+                return local
+            return self._summarize_player_matches(
+                cleaned, plat, source="local_cache", matches=[], notice="本地索引库中暂未收录该玩家的斗魂对局。"
+            )
+
+        cache_key = f"{plat}:{cleaned.lower()}"
+        cached = self._player_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        api_key = self.settings.try_load_api_key()
+        if not api_key and self._riot_client_factory is None:
+            local = self._search_player_local(cleaned, plat)
+            if local:
+                local["notice"] = "未配置 Riot API Key，已展示本地索引库中的历史对局。"
+                return local
+            return self._summarize_player_matches(
+                cleaned,
+                plat,
+                source="local_cache",
+                matches=[],
+                notice="当前未配置有效 Riot API Key，且本地库中未收录该玩家。",
+            )
+
+        game_name, tag_line = cleaned.split("#", 1)
+        try:
+            client = (
+                self._riot_client_factory()
+                if self._riot_client_factory is not None
+                else RiotClient.from_settings(self.settings)
+            )
+            with client:
+                acc = client.get_account_by_riot_id(plat, game_name, tag_line)
+                puuid = str(acc.get("puuid", ""))
+                canonical_rid = f"{acc.get('gameName', game_name)}#{acc.get('tagLine', tag_line)}"
+                if not puuid:
+                    raise RiotNotFoundError(404, "PUUID missing", "account-v1")
+
+                mids = client.get_match_ids_by_puuid(
+                    plat,
+                    puuid,
+                    queue=self.settings.arena.queue_ids[0],
+                    start=0,
+                    count=self.settings.web.live_player_match_limit,
+                )
+
+                match_cards: list[dict[str, Any]] = []
+                lookup_cache: dict[str, tuple[Any, ...]] = {}
+
+                for mid in mids:
+                    cached_detail = self._live_match_cache.get(mid)
+                    payload = None
+                    if cached_detail is None:
+                        payload = client.get_match(plat, mid)
+                        m_row, b_rows, _, p_rows, _, _ = parse_arena_match(
+                            payload,
+                            min_valid_duration=self.settings.arena.min_valid_duration_seconds,
+                        )
+                        detail = self._build_match_detail_from_parsed(m_row, b_rows, p_rows)
+                        self._live_match_cache.set(mid, (detail, p_rows, m_row))
+                        cached_detail = (detail, p_rows, m_row)
+
+                    detail, p_rows, m_row = cached_detail
+                    patch = str(m_row["patch"])
+                    if patch not in lookup_cache:
+                        lookup_cache[patch] = self._load_static_lookups(patch)
+                    dd_ver, champs, augs, items = lookup_cache[patch]
+
+                    target_p = next((x for x in p_rows if x.get("puuid") == puuid), None)
+                    if target_p is None:
+                        continue
+                    enriched = self._enrich_participant(target_p, champs, augs, items, dd_ver)
+                    match_cards.append(
+                        {
+                            "match_id": mid,
+                            "patch": patch,
+                            "queue_id": int(m_row["queue_id"] or 1700),
+                            "game_duration_sec": int(m_row["game_duration_sec"] or 0),
+                            "game_start_utc": m_row.get("game_start_utc", ""),
+                            "participant_count": int(m_row.get("participant_count") or 16),
+                            "player": enriched,
+                        }
+                    )
+
+            result = self._summarize_player_matches(
+                canonical_rid,
+                plat,
+                source="riot_live",
+                matches=match_cards,
+                notice="" if match_cards else "该玩家在该大区近期没有斗魂竞技场（Queue 1700）对局记录。",
+            )
+            self._player_cache.set(cache_key, result)
+            return result
+
+        except RiotNotFoundError:
+            local = self._search_player_local(cleaned, plat)
+            if local:
+                return local
+            return self._summarize_player_matches(
+                cleaned,
+                plat,
+                source="riot_live",
+                matches=[],
+                notice=f"未在 {plat.upper()} 所属集群查到 Riot ID「{cleaned}」，请检查名称与标签。",
+            )
+        except (RiotAuthError, RiotAPIError) as exc:
+            logger.warning("Live Riot API lookup failed for %s: %s", cleaned, exc)
+            local = self._search_player_local(cleaned, plat)
+            if local:
+                local["notice"] = "实时 API 暂不可用（Key 过期或限流），已自动回退展示本地索引库记录。"
+                return local
+            return self._summarize_player_matches(
+                cleaned,
+                plat,
+                source="fallback",
+                matches=[],
+                notice="实时 Riot API 暂不可用（请检查服务器上的 API Key 是否已刷新），且本地库无此玩家记录。",
+            )
+
+    def get_match_detail(self, match_id: str) -> dict[str, Any] | None:
+        cached = self._live_match_cache.get(match_id)
+        if cached is not None:
+            return cached[0]
+
+        if not {"fact_arena_matches", "fact_arena_participants"}.issubset(self._views):
+            return None
+
+        m_rows = self._query_dicts(
+            "SELECT * FROM fact_arena_matches WHERE match_id = ? LIMIT 1", [match_id]
+        )
+        if not m_rows:
+            return None
+
+        p_rows = self._query_dicts(
+            "SELECT * FROM fact_arena_participants WHERE match_id = ? ORDER BY placement ASC, subteam_id ASC",
+            [match_id],
+        )
+        b_rows = (
+            self._query_dicts(
+                "SELECT * FROM fact_arena_bans WHERE match_id = ? ORDER BY pick_turn ASC",
+                [match_id],
+            )
+            if "fact_arena_bans" in self._views
+            else []
+        )
+        return self._build_match_detail_from_parsed(m_rows[0], b_rows, p_rows)

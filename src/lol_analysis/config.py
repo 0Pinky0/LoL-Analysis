@@ -77,12 +77,23 @@ class StorageConfig(BaseModel):
     zstd_compression_level: int = 3
 
 
+class WebConfig(BaseModel):
+    host: str = "127.0.0.1"
+    port: int = 8000
+    base_path: str = "/lol-arena"
+    app_name: str = "LoL Arena Review (z-foundry.com)"
+    riot_txt_file: str = "riot.txt"
+    player_cache_ttl_seconds: int = 600
+    live_player_match_limit: int = 8
+
+
 class Settings(BaseModel):
     project_root: Path = Field(default_factory=lambda: Path.cwd())
     riot: RiotConfig = Field(default_factory=RiotConfig)
     arena: ArenaConfig = Field(default_factory=ArenaConfig)
     static_data: StaticDataConfig = Field(default_factory=StaticDataConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
+    web: WebConfig = Field(default_factory=WebConfig)
 
     def resolve_path(self, relative_or_abs: str | Path) -> Path:
         p = Path(relative_or_abs)
@@ -138,6 +149,25 @@ class Settings(BaseModel):
         raise RuntimeError(
             f"Riot API key not found. Set RIOT_API_KEY or place key in {key_path}."
         )
+
+    def try_load_api_key(self) -> str | None:
+        """Return Riot API key if configured, else None (used for graceful web fallback)."""
+        try:
+            return self.load_api_key()
+        except RuntimeError:
+            return None
+
+    def load_riot_txt(self) -> str | None:
+        """Load Riot domain verification token from RIOT_TXT_CONTENT env var or riot.txt file."""
+        env_val = os.getenv("RIOT_TXT_CONTENT", "").strip()
+        if env_val:
+            return env_val
+        file_path = self.resolve_path(self.web.riot_txt_file)
+        if file_path.exists():
+            content = file_path.read_text(encoding="utf-8-sig").strip()
+            if content:
+                return content
+        return None
 
 
 def platform_to_regional(platform: str) -> str:

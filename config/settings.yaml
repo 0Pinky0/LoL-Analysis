@@ -51,3 +51,15 @@ storage:
   # Number of matches packed into each Bronze .jsonl.zst shard (avoids tiny-file explosion on Windows)
   raw_shard_max_records: 500
   zstd_compression_level: 3
+
+web:
+  host: "127.0.0.1"
+  port: 8000
+  # Public mount path under z-foundry.com (used for docs & deployment reference; frontend uses relative paths)
+  base_path: "/lol-arena"
+  app_name: "LoL Arena Review"
+  # Riot Developer Portal domain verification file (or override with RIOT_TXT_CONTENT env var)
+  riot_txt_file: "riot.txt"
+  # Cache TTL (seconds) for live Riot ID match history lookups
+  player_cache_ttl_seconds: 600
+  live_player_match_limit: 8

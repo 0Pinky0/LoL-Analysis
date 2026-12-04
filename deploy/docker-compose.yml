@@ -1,0 +1,15 @@
+services:
+  lol-arena-web:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: lol-arena-web
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - ../.env
+    volumes:
+      - ../data:/app/data
+      - ../riot.txt:/app/riot.txt:ro
+      - ../api-key.txt:/app/api-key.txt:ro

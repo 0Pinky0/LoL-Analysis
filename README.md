@@ -36,6 +36,21 @@ uv run lol-arena build-silver
 # 6. 查看采集进度与快速分析统计
 uv run lol-arena status
 uv run lol-arena summary
+
+# 7. 启动合规版网页 Demo（本地 http://127.0.0.1:8000/，线上可反代至 z-foundry.com/lol-arena/）
+uv run lol-arena serve --host 127.0.0.1 --port 8000
 ```
 
+## 腾讯云部署与 Personal Key 申请
+
+参见 [deploy/DEPLOY.md](deploy/DEPLOY.md)，内含：
+- `z-foundry.com/lol-arena/` 子路径 Nginx 反代与 `https://z-foundry.com/riot.txt` 校验配置（[deploy/nginx-z-foundry-lol-arena.conf](deploy/nginx-z-foundry-lol-arena.conf)）
+- `systemd` 常驻服务与 `Docker Compose` 配置
+- Riot Personal API Key 申请说明模板与合规自检
+
 > **提示**：Riot Development API Key 每 24 小时过期，过期或重新生成后直接覆盖 `api-key.txt` 即可继续断点续传抓取，已入库对局不会重复拉取。
+
+## Legal Disclaimer
+
+LoL Arena Review (`z-foundry.com/lol-arena`) isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.
+

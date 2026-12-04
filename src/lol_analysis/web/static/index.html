@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LoL Arena Review · 斗魂竞技场复盘与英雄数据</title>
+  <link rel="stylesheet" href="./assets/styles.css" />
+</head>
+<body>
+  <div class="bg-glow"></div>
+
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <div class="brand-mark">A</div>
+        <div>
+          <h1 id="app-title">LoL Arena Review</h1>
+          <p class="brand-sub">斗魂竞技场个人对局复盘 · 英雄表现与图鉴 · z-foundry.com</p>
+        </div>
+      </div>
+
+      <nav class="tabs" role="tablist">
+        <button class="tab-btn active" data-tab="review" role="tab">
+          个人战绩复盘 <span>Match Review</span>
+        </button>
+        <button class="tab-btn" data-tab="meta" role="tab">
+          英雄与双人概览 <span>Champions &amp; Duos</span>
+        </button>
+        <button class="tab-btn" data-tab="codex" role="tab">
+          海克斯与装备图鉴 <span>Arena Codex</span>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container main-content">
+    <!-- Compliance & KPI Strip -->
+    <section class="hero-strip">
+      <div class="kpi-grid" id="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">已索引对局 · Indexed Matches</div>
+          <div class="kpi-value" id="kpi-matches">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">收录玩家 · Unique Players</div>
+          <div class="kpi-value" id="kpi-players">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">英雄图鉴 · Champions</div>
+          <div class="kpi-value" id="kpi-champions">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">海克斯 / 竞技场装备 · Codex</div>
+          <div class="kpi-value" id="kpi-codex">—</div>
+        </div>
+      </div>
+      <div class="policy-pill">
+        <span class="dot"></span>
+        <span>
+          <strong>Riot Policy Compliant:</strong>
+          本工具仅提供个人历史对局复盘、英雄/双人基础表现与海克斯/装备百科图鉴；严格遵循 Riot Games 开发者政策，不展示海克斯强化或竞技场装备胜率排行，不提供局内实时辅助。
+        </span>
+      </div>
+    </section>
+
+    <!-- TAB 1: Personal Match Review -->
+    <section class="tab-panel active" id="tab-review">
+      <div class="panel-card search-card">
+        <div class="panel-header">
+          <div>
+            <h2>个人斗魂战绩复盘 · Personal Arena Match Review</h2>
+            <p class="muted">
+              输入 Riot ID（<code>Name#TAG</code>）查询近期斗魂竞技场（Queue 1700）对局记录，点击任意对局可展开完整 16 人 8 队复盘战报。
+            </p>
+          </div>
+        </div>
+
+        <form id="player-search-form" class="search-bar">
+          <select id="platform-select" aria-label="Platform">
+            <option value="kr">KR (韩国)</option>
+            <option value="na1">NA1 (北美)</option>
+            <option value="euw1">EUW1 (西欧)</option>
+            <option value="eun1">EUN1 (北欧/东欧)</option>
+            <option value="jp1">JP1 (日本)</option>
+            <option value="tw2">TW2 (台湾)</option>
+            <option value="sg2">SG2 (东南亚)</option>
+            <option value="oc1">OC1 (大洋洲)</option>
+            <option value="vn2">VN2 (越南)</option>
+            <option value="br1">BR1 (巴西)</option>
+          </select>
+          <input
+            id="riot-id-input"
+            type="text"
+            placeholder="输入 Riot ID，例如 PlayerName#KR1"
+            autocomplete="off"
+            required
+          />
+          <button type="submit" class="btn-primary" id="search-submit-btn">查询战绩 · Search</button>
+        </form>
+
+        <div class="sample-players" id="sample-players-wrap">
+          <span class="muted">快速预览本地已收录玩家（点击即看）：</span>
+          <div class="chip-list" id="sample-players-list"></div>
+        </div>
+      </div>
+
+      <div id="player-result" class="player-result hidden"></div>
+    </section>
+
+    <!-- TAB 2: Champion & Duo Meta -->
+    <section class="tab-panel" id="tab-meta">
+      <div class="panel-card">
+        <div class="panel-header wrap">
+          <div>
+            <h2>英雄表现概览 · Champion Arena Stats</h2>
+            <p class="muted">按版本聚合有效斗魂对局的英雄平均名次、前四率、吃鸡率与 Ban 率。</p>
+          </div>
+          <div class="controls">
+            <select id="meta-patch-select" aria-label="Patch"></select>
+            <select id="meta-sort-select" aria-label="Sort">
+              <option value="avg_placement">按平均名次 · Avg Placement</option>
+              <option value="top4_rate">按前四率 · Top 4 Rate</option>
+              <option value="top1_rate">按吃鸡率 · Top 1 Rate</option>
+              <option value="games">按登场场次 · Games</option>
+              <option value="ban_rate">按 Ban 率 · Ban Rate</option>
+              <option value="avg_damage">按场均伤害 · Avg Damage</option>
+            </select>
+            <input id="meta-min-games" type="number" min="1" value="1" title="最小场次" />
+            <input id="meta-search" type="search" placeholder="筛选英雄名（中/英）..." />
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>英雄 · Champion</th>
+                <th class="num">场次</th>
+                <th class="num">平均名次</th>
+                <th class="num">前四率 Top4</th>
+                <th class="num">吃鸡率 Top1</th>
+                <th class="num">Ban 率</th>
+                <th class="num">均 K/D/A</th>
+                <th class="num">均伤害</th>
+              </tr>
+            </thead>
+            <tbody id="champions-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel-card">
+        <div class="panel-header wrap">
+          <div>
+            <h2>双人英雄组合 · Duo Synergies</h2>
+            <p class="muted">统计同队 2v2 双人搭档组合的登场次数与名次表现。</p>
+          </div>
+          <div class="controls">
+            <input id="duo-search" type="search" placeholder="搜索搭档英雄..." />
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>双人组合 · Duo Pair</th>
+                <th class="num">场次</th>
+                <th class="num">平均名次</th>
+                <th class="num">前四率 Top4</th>
+                <th class="num">吃鸡率 Top1</th>
+                <th class="num">双人总均伤</th>
+              </tr>
+            </thead>
+            <tbody id="duos-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: Arena Codex (Pure Encyclopedia — No Winrates!) -->
+    <section class="tab-panel" id="tab-codex">
+      <div class="panel-card">
+        <div class="panel-header wrap">
+          <div>
+            <h2>斗魂竞技场图鉴 · Arena Augments &amp; Items Codex</h2>
+            <p class="muted">
+              纯百科资料库（源自 Data Dragon &amp; CommunityDragon），用于查阅海克斯强化与棱彩/竞技场装备效果。按 Riot 政策不展示任何海克斯或装备胜率数据。
+            </p>
+          </div>
+          <div class="controls">
+            <select id="codex-patch-select" aria-label="Static Patch"></select>
+            <div class="subtab-group">
+              <button class="subtab-btn active" data-codex="augments">海克斯强化 · Augments</button>
+              <button class="subtab-btn" data-codex="items">竞技场装备 · Items</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="codex-filters" id="codex-augment-filters">
+          <button class="filter-pill active" data-rarity="">全部品质</button>
+          <button class="filter-pill rarity-prismatic" data-rarity="kPrismatic">棱彩 Prismatic</button>
+          <button class="filter-pill rarity-gold" data-rarity="kGold">黄金 Gold</button>
+          <button class="filter-pill rarity-silver" data-rarity="kSilver">白银 Silver</button>
+          <input id="codex-aug-search" type="search" placeholder="搜索海克斯名称或效果关键词..." />
+        </div>
+
+        <div class="codex-filters hidden" id="codex-item-filters">
+          <button class="filter-pill active" data-cat="prismatic">棱彩装备 Prismatic</button>
+          <button class="filter-pill" data-cat="arena_variant">竞技场传说装 Arena</button>
+          <button class="filter-pill" data-cat="guardian_starter">守护者出门装 Starter</button>
+          <button class="filter-pill" data-cat="anvil">锻造铁砧 Anvil</button>
+          <input id="codex-item-search" type="search" placeholder="搜索装备名称或属性描述..." />
+        </div>
+
+        <div class="codex-count muted" id="codex-count"></div>
+        <div class="codex-grid" id="codex-grid"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Match Detail Modal -->
+  <div class="modal-backdrop hidden" id="match-modal" role="dialog" aria-modal="true">
+    <div class="modal-content">
+      <div class="modal-header">
+        <div>
+          <h3 id="modal-title">对局详情</h3>
+          <p class="muted" id="modal-subtitle"></p>
+        </div>
+        <button class="icon-close" id="modal-close" aria-label="Close">×</button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Official Riot Legal Jibber Jabber Footer -->
+  <footer class="footer">
+    <div class="container">
+      <p class="legal-en">
+        <strong>LoL Arena Review (z-foundry.com/lol-arena)</strong> isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.
+      </p>
+      <p class="legal-zh">
+        开源个人研究项目 · 数据源自 Riot Games Official API、Data Dragon 与 CommunityDragon ·
+        <a href="https://github.com/0Pinky0/LoL-Analysis" target="_blank" rel="noopener">GitHub: 0Pinky0/LoL-Analysis</a>
+      </p>
+    </div>
+  </footer>
+
+  <script src="./assets/app.js"></script>
+</body>
+</html>

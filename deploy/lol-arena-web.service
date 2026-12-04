@@ -1,0 +1,15 @@
+[Unit]
+Description=LoL Arena Review Web Demo (z-foundry.com/lol-arena)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/lol-analysis
+EnvironmentFile=-/opt/lol-analysis/.env
+ExecStart=/root/.local/bin/uv run lol-arena serve --host 127.0.0.1 --port 8000
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
