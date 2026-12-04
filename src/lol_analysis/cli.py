@@ -461,6 +461,75 @@ def run_sql(
         _print_df_table(df, "DuckDB Query Result")
 
 
+@app.command("run-phase1")
+def run_phase1(
+    patch: str = typer.Option("16.23", "--patch", help="Target patch (default: 16.23)."),
+    queue_id: int = typer.Option(1750, "--queue", "-q", help="Target Arena queue ID (default: 1750 = 3x6 Arena)."),
+    method: str = typer.Option("gmm", "--method", help="Primary soft clustering method: gmm or nmf."),
+    k: int | None = typer.Option(None, "--k", help="Optional fixed archetype count K; omit to auto-select from candidates."),
+    min_champ_games: int = typer.Option(5, "--min-champ-games", help="Minimum games per champion for profiles & sensitivity."),
+    min_pair_games: int = typer.Option(5, "--min-pair-games", help="Minimum games per 2-champ pair for excess synergy."),
+    n_splits: int = typer.Option(5, "--folds", help="Number of match-grouped CV folds for M0-M2.5 benchmark."),
+    residualize_placement: bool = typer.Option(
+        False,
+        "--residualize-placement/--no-residualize-placement",
+        help="Optionally center placement-sensitive behavioral ratios within each placement rank.",
+    ),
+    compare_nmf: bool = typer.Option(
+        True,
+        "--compare-nmf/--no-compare-nmf",
+        help="Also run NMF at selected K for cross-method stability comparison when method=gmm.",
+    ),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Run Phase 1 Arena champion soft reclassification, polymorphism map, M0-M2.5 benchmark & report."""
+    from lol_analysis.research.report import run_phase1_pipeline
+
+    _configure_logging(verbose)
+    settings = _get_settings(config)
+
+    try:
+        artifacts = run_phase1_pipeline(
+            settings,
+            patch=patch,
+            queue_id=queue_id,
+            method=method.lower(),
+            k=k,
+            min_champ_games=min_champ_games,
+            min_pair_games=min_pair_games,
+            n_splits=n_splits,
+            residualize_placement=residualize_placement,
+            compare_nmf=compare_nmf,
+        )
+    except ValueError as exc:
+        console.print(f"[bold red]Phase 1 运行中止[/bold red]: {exc}")
+        raise typer.Exit(code=1) from exc
+
+    cov = artifacts.coverage
+    console.print(
+        f"[bold green]Phase 1 研究引擎完成[/bold green] | Patch: [cyan]{patch}[/cyan] (Queue {queue_id}) | "
+        f"对局: {cov['matches']} | 小队: {cov['subteams']} | 参与者: {cov['participants']} | "
+        f"选定原型数 K={artifacts.clustering.k} ({artifacts.clustering.method.upper()})"
+    )
+    _print_df_table(
+        artifacts.clustering.archetype_summary.select(
+            ["archetype_id", "archetype_name", "soft_weight_share", "hard_count", "avg_placement", "win_rate"]
+        ),
+        f"发现的 {artifacts.clustering.k} 个 3×6 斗魂实证原型",
+    )
+    bm_all = artifacts.benchmark.metrics.filter(artifacts.benchmark.metrics["slice"] == "all")
+    if not bm_all.is_empty():
+        _print_df_table(
+            bm_all.select(
+                ["model", "rmse", "delta_rmse_vs_m0", "r2", "roc_auc", "delta_auc_vs_m0", "brier_score", "p_val_vs_m0_mse"]
+            ),
+            f"无泄漏 Match-Grouped {artifacts.benchmark.n_splits}-Fold CV 对照基准 (All Squads)",
+        )
+    console.print(f"  报告路径: [cyan]{artifacts.report_path}[/cyan]")
+    console.print(f"  Gold Parquet 输出数: {len(artifacts.parquet_files)} ({artifacts.output_dir})")
+
+
 @app.command("serve")
 def serve(
     host: str | None = typer.Option(None, "--host", help="Bind host (default from settings: 127.0.0.1)."),

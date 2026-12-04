@@ -103,15 +103,27 @@ class RawShardWriter:
 
 
 def iter_raw_shard(shard_path: Path) -> Iterator[dict[str, Any]]:
-    """Stream-decompress a (possibly multi-frame) `.jsonl.zst` file yielding JSON objects."""
+    """Stream-decompress a (possibly multi-frame) `.jsonl.zst` file yielding JSON objects.
+
+    Handles concurrent appends gracefully by stopping cleanly if a trailing frame is
+    mid-write during a live background crawl.
+    """
     dctx = zstd.ZstdDecompressor()
-    with shard_path.open("rb") as raw_fh, dctx.stream_reader(raw_fh, read_across_frames=True) as reader:
+    with shard_path.open("rb") as raw_fh, dctx.stream_reader(
+        raw_fh, read_across_frames=True
+    ) as reader:
         text_stream = io.TextIOWrapper(reader, encoding="utf-8")
-        for line in text_stream:
-            line = line.strip()
-            if not line:
-                continue
-            yield json.loads(line)
+        try:
+            for line in text_stream:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    yield json.loads(line)
+                except json.JSONDecodeError:
+                    break
+        except zstd.ZstdError:
+            return
 
 
 def find_raw_shards(raw_dir: Path, patch: str | None = None) -> list[Path]:
