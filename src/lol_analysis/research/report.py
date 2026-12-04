@@ -18,6 +18,12 @@ from lol_analysis.research.benchmark import (
 )
 from lol_analysis.research.clustering import ClusteringOutput, run_soft_clustering_study
 from lol_analysis.research.features import load_research_dataset, summarize_dataset_coverage
+from lol_analysis.research.mechanics import (
+    build_champion_mechanic_atlas,
+    load_static_champion_mechanics,
+    parse_participant_challenge_telemetry,
+)
+from lol_analysis.research.phase2a import Phase2ABenchmarkOutput, run_phase2a_benchmark
 
 
 @dataclass
@@ -522,4 +528,429 @@ def run_phase1_pipeline(
         nmf_comparison=nmf_comparison,
         benchmark=benchmark,
         excess_synergy=excess_synergy,
+    )
+
+
+@dataclass
+class Phase2AArtifacts:
+    patch: str
+    queue_id: int
+    output_dir: Path
+    report_path: Path
+    parquet_files: dict[str, Path]
+    coverage: dict[str, Any]
+    champion_mechanics: pl.DataFrame
+    benchmark: Phase2ABenchmarkOutput
+
+
+def render_phase2a_markdown(
+    *,
+    patch: str,
+    queue_id: int,
+    coverage: dict[str, Any],
+    champion_mechanics: pl.DataFrame,
+    benchmark: Phase2ABenchmarkOutput,
+) -> str:
+    """Render a comprehensive Chinese scientific report for Phase 2A."""
+    now_str = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    matches = int(coverage.get("matches", 0))
+    subteams = int(coverage.get("subteams", 0))
+    participants = int(coverage.get("participants", 0))
+    meraki_cnt = (
+        int(champion_mechanics["has_meraki_kit"].sum())
+        if "has_meraki_kit" in champion_mechanics.columns
+        else 0
+    )
+
+    lines: list[str] = [
+        f"# 斗魂竞技场 3×6（Patch {patch} / Queue {queue_id}）Phase 2A 细粒度机制拆解与非线性交互阵容报告",
+        "",
+        f"- **生成时间**：{now_str}",
+        f"- **数据规模**：{matches:,} 局有效 3×6 对局 / {subteams:,} 支 3 人小队 / {participants:,} 参与者人次",
+        f"- **细粒度英雄机制图谱**：{champion_mechanics.height} / 173 英雄（Meraki 技能结构解析 {meraki_cnt} + CDragon/DDragon 补全 {champion_mechanics.height - meraki_cnt}）",
+        f"- **实证原型基准维度**：`K = {benchmark.k}`，Match-Grouped `{benchmark.n_splits}`-Fold CV（全链路严格无泄漏）",
+        "",
+    ]
+
+    # Section 1: 7-model ablation ladder
+    lines.append("## 1. 严格无泄漏 7 模型消融对照基准（M0 → M2.5 → M3a/b/c → M4a/b）")
+    lines.append("")
+    lines.append(
+        "所有模型共享同一套按 `match_id` 分组的 5 折切分；单卡强度（M0）、软原型（M2.5/M3a）、实测遥测（M3b）与双人超额协同（M4b）"
+        "均严格在各训练折内部拟合（且 M0 与 M4b 采用嵌套内层 5 折 OOF 防止目标编码过拟合）。p 值为按对局聚类的配对 t 检验。"
+    )
+    lines.append("")
+
+    bm_rows = [
+        [
+            r["slice"],
+            r["model"],
+            r["n_squads"],
+            _fmt_num(r["rmse"], 4),
+            f"{r['delta_rmse_vs_m0']:+.4f}",
+            f"{r['delta_rmse_vs_m25']:+.4f}",
+            _fmt_num(r["r2"], 4),
+            _fmt_num(r["roc_auc"], 4),
+            f"{r['delta_auc_vs_m0']:+.4f}" if r["delta_auc_vs_m0"] is not None else "—",
+            _fmt_num(r["brier_score"], 4),
+            _fmt_num(r["p_val_vs_m0_mse"], 4),
+            _fmt_num(r["p_val_vs_m25_mse"], 4),
+        ]
+        for r in benchmark.metrics.iter_rows(named=True)
+    ]
+    lines.append(
+        _md_table(
+            [
+                "切片",
+                "模型",
+                "小队数",
+                "RMSE↓",
+                "ΔRMSE(M0)",
+                "ΔRMSE(M2.5)",
+                "R²↑",
+                "Top3 AUC↑",
+                "ΔAUC(M0)",
+                "Brier↓",
+                "p_MSE(vs M0)",
+                "p_MSE(vs M2.5)",
+            ],
+            bm_rows,
+        )
+    )
+
+    # Section 2: K x K Archetype pairwise synergy matrix
+    lines.append(f"## 2. 3×6 斗魂 {benchmark.k}×{benchmark.k} 原型两两超额协同矩阵（扣除 M0 单卡强度）")
+    lines.append("")
+    lines.append(
+        "通过软原型期望配对权重 $I_{ab}$ 检验不同原型搭配（含同原型重复 $I_{aa}$）在扣除单卡期望胜率后的真实协同增益。"
+    )
+    lines.append("")
+    ai = benchmark.archetype_interactions
+    if not ai.is_empty():
+        lines.append("### 最强正向原型搭配 Top 12")
+        lines.append("")
+        pos_ai = [
+            [
+                f"{r['archetype_1_name']} + {r['archetype_2_name']}",
+                "同型重复" if r["is_same_archetype"] else "跨型互补",
+                f"{r['effective_pair_weight']:.0f}",
+                _fmt_pct(r["raw_win_rate"]),
+                _fmt_pct(r["expected_win_rate_m0"]),
+                f"{r['eb_excess_win'] * 100:+.2f}%",
+                f"{r['eb_excess_placement']:+.3f}",
+                f"{r['ridge_coef_excess_win'] * 100:+.2f}%",
+                f"{r['z_score_excess_win']:+.2f}",
+            ]
+            for r in ai.head(12).iter_rows(named=True)
+        ]
+        lines.append(
+            _md_table(
+                [
+                    "原型搭配",
+                    "类型",
+                    "有效配对权重",
+                    "实际 Top3",
+                    "M0 期望 Top3",
+                    "EB 超额胜率",
+                    "EB 超额名次",
+                    "多变量 Ridge 偏效应",
+                    "Z 值",
+                ],
+                pos_ai,
+            )
+        )
+
+        lines.append("### 最差/冲突原型搭配 Top 10")
+        lines.append("")
+        neg_ai = [
+            [
+                f"{r['archetype_1_name']} + {r['archetype_2_name']}",
+                "同型重复" if r["is_same_archetype"] else "跨型互补",
+                f"{r['effective_pair_weight']:.0f}",
+                _fmt_pct(r["raw_win_rate"]),
+                _fmt_pct(r["expected_win_rate_m0"]),
+                f"{r['eb_excess_win'] * 100:+.2f}%",
+                f"{r['eb_excess_placement']:+.3f}",
+                f"{r['ridge_coef_excess_win'] * 100:+.2f}%",
+                f"{r['z_score_excess_win']:+.2f}",
+            ]
+            for r in ai.sort("eb_excess_win", descending=False).head(10).iter_rows(named=True)
+        ]
+        lines.append(
+            _md_table(
+                [
+                    "原型搭配",
+                    "类型",
+                    "有效配对权重",
+                    "实际 Top3",
+                    "M0 期望 Top3",
+                    "EB 超额胜率",
+                    "EB 超额名次",
+                    "多变量 Ridge 偏效应",
+                    "Z 值",
+                ],
+                neg_ai,
+            )
+        )
+
+    # Section 3: Fine-grained mechanic partial effects & OOF GBDT importance
+    lines.append("## 3. 细粒度 3 人阵容机制要素诊断（偏效应 + 折外 GBDT 置换重要度）")
+    lines.append("")
+    lines.append(
+        "下表展示在扣除 `M0` 单卡强度后，最显著影响 3 人小队超额胜率的细粒度机制要素（按单变量偏相关 p 值与多变量标准化 Ridge 系数及折外 GBDT 置换重要度排序）。"
+    )
+    lines.append("")
+    md = benchmark.mechanic_diagnostics
+    if not md.is_empty():
+        top_sig = md.head(18)
+        m_rows = [
+            [
+                r["feature"],
+                r["label_zh"],
+                f"{r['mean_val']:.3f}",
+                f"{r['corr_excess_win']:+.4f}",
+                f"{r['p_val_excess_win']:.4f}",
+                f"{r['std_ridge_excess_win'] * 100:+.3f}%",
+                f"{r['std_ridge_excess_place']:+.4f}",
+                f"{r['gbdt_oof_perm_imp_mse']:+.6f}",
+            ]
+            for r in top_sig.iter_rows(named=True)
+        ]
+        lines.append(
+            _md_table(
+                [
+                    "特征名",
+                    "中文含义",
+                    "小队均值",
+                    "超额胜率相关 r",
+                    "p 值",
+                    "多变量偏效应(1SD胜率)",
+                    "多变量偏效应(1SD名次)",
+                    "GBDT折外重要度(ΔMSE)",
+                ],
+                m_rows,
+            )
+        )
+
+        lines.append("### 折外 HistGBDT 置换重要度 Top 10 机制要素")
+        lines.append("")
+        gbdt_top = md.sort("gbdt_oof_perm_imp_mse", descending=True).head(10)
+        g_rows = [
+            [
+                r["feature"],
+                r["label_zh"],
+                f"{r['gbdt_oof_perm_imp_mse']:+.6f}",
+                f"{r['corr_excess_win']:+.4f}",
+                f"{r['std_ridge_excess_win'] * 100:+.3f}%",
+            ]
+            for r in gbdt_top.iter_rows(named=True)
+        ]
+        lines.append(
+            _md_table(
+                ["特征名", "中文含义", "GBDT折外重要度(ΔMSE)", "超额胜率相关 r", "多变量偏效应(1SD胜率)"],
+                g_rows,
+            )
+        )
+
+    # Section 4: 3-Man Macro Role Triplets
+    lines.append("## 4. 3 人宏观原型阵容谱系榜（扣除 M0 单卡期望强度）")
+    lines.append("")
+    at = benchmark.archetype_triplets
+    if not at.is_empty():
+        lines.append("### 最强正向宏观 3 人阵容 Top 15")
+        lines.append("")
+        pos_t = [
+            [
+                r["triplet_label"],
+                r["n_distinct_archetypes"],
+                r["squads"],
+                _fmt_pct(r["raw_win_rate"]),
+                _fmt_pct(r["expected_win_rate_m0"]),
+                f"{r['eb_excess_win'] * 100:+.2f}%",
+                f"{r['raw_avg_placement']:.2f}",
+                f"{r['eb_excess_placement']:+.3f}",
+                f"{r['z_score_win']:+.2f}",
+                r["example_comps"],
+            ]
+            for r in at.head(15).iter_rows(named=True)
+        ]
+        lines.append(
+            _md_table(
+                [
+                    "3 人宏观原型搭配",
+                    "不同原型数",
+                    "小队数",
+                    "实际 Top3",
+                    "M0 期望 Top3",
+                    "EB 超额胜率",
+                    "均名次",
+                    "EB 超额名次",
+                    "Z 值",
+                    "典型英雄组合示例",
+                ],
+                pos_t,
+            )
+        )
+
+        lines.append("### 最弱/负协同宏观 3 人阵容 Top 10")
+        lines.append("")
+        neg_t = [
+            [
+                r["triplet_label"],
+                r["n_distinct_archetypes"],
+                r["squads"],
+                _fmt_pct(r["raw_win_rate"]),
+                _fmt_pct(r["expected_win_rate_m0"]),
+                f"{r['eb_excess_win'] * 100:+.2f}%",
+                f"{r['raw_avg_placement']:.2f}",
+                f"{r['eb_excess_placement']:+.3f}",
+                f"{r['z_score_win']:+.2f}",
+                r["example_comps"],
+            ]
+            for r in at.sort("eb_excess_win", descending=False).head(10).iter_rows(named=True)
+        ]
+        lines.append(
+            _md_table(
+                [
+                    "3 人宏观原型搭配",
+                    "不同原型数",
+                    "小队数",
+                    "实际 Top3",
+                    "M0 期望 Top3",
+                    "EB 超额胜率",
+                    "均名次",
+                    "EB 超额名次",
+                    "Z 值",
+                    "典型英雄组合示例",
+                ],
+                neg_t,
+            )
+        )
+    else:
+        lines.append("_（当前样本下尚无满足最小小队数阈值的宏观 3 人原型组合）_\n")
+
+    # Section 5: Champion Mechanic Atlas coverage summary
+    lines.append("## 5. 173 英雄细粒度机制图谱覆盖统计")
+    lines.append("")
+    if not champion_mechanics.is_empty():
+        flag_cols = [
+            ("kit_knockup_displace", "具备击飞/位移强开机制"),
+            ("kit_ally_heal_shield", "技能含队友奶盾"),
+            ("kit_ally_buff_save", "技能含队友保命/增速/无敌"),
+            ("kit_self_sustain", "技能含自我续航/吸血/自盾"),
+            ("kit_invuln_untargetable", "具备无敌/不可选中/复活/隐身"),
+            ("kit_percent_hp_or_true", "具备百分比/真伤/双抗削减（反坦）"),
+            ("kit_execute_reset", "具备斩杀/击杀刷新机制"),
+        ]
+        f_rows = []
+        for col, label in flag_cols:
+            if col in champion_mechanics.columns:
+                cnt = int((champion_mechanics[col] > 0.5).sum())
+                sample_names = ", ".join(
+                    champion_mechanics.filter(pl.col(col) > 0.5)["name_zh"].head(6).to_list()
+                )
+                f_rows.append([label, f"{cnt} / {champion_mechanics.height}", sample_names])
+        lines.append(_md_table(["细分机制要素", "命中英雄数", "代表英雄示例"], f_rows))
+
+    lines.extend(
+        [
+            "## 6. 方法论审慎声明",
+            "",
+            "1. **全链路防泄漏**：`M0` 单卡强度与 `M4b` 双人超额协同均采用嵌套内层 5 折 OOF 编码，`M2.5 / M3a / M3b / M3c / M4a` 的聚类与遥测均在各外层训练折内独立拟合，严防目标编码虚高。",
+            "2. **公开站合规边界**：所有 8×8 原型协同矩阵、细粒度机制诊断与 3 人宏观阵容榜均严格不包含海克斯强化或竞技场装备胜率，可安全回流至 `z-foundry.com/lol-arena/` 作为阵容指导洞察。",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def run_phase2a_pipeline(
+    settings: Settings,
+    *,
+    patch: str = "16.23",
+    queue_id: int = 1750,
+    method: str = "gmm",
+    k: int = 8,
+    min_champ_games: int = 30,
+    min_triplet_squads: int = 30,
+    n_splits: int = 5,
+    residualize_placement: bool = False,
+    random_state: int = 42,
+) -> Phase2AArtifacts:
+    """Execute end-to-end Phase 2A fine-grained mechanic & non-linear interaction pipeline."""
+    ds = load_research_dataset(
+        settings,
+        patch=patch,
+        queue_id=queue_id,
+        residualize_placement=residualize_placement,
+    )
+    if ds.participants.is_empty():
+        raise ValueError(
+            f"No Silver participants found for patch={patch}, queue_id={queue_id}. "
+            "Run `lol-arena build-silver` first."
+        )
+
+    coverage = summarize_dataset_coverage(ds)
+    static_mechanics = load_static_champion_mechanics(settings, ds.taxonomy, patch=patch)
+    clustering = run_soft_clustering_study(
+        ds.participants,
+        method=method,
+        k=k,
+        min_champ_games=min_champ_games,
+        random_state=random_state,
+    )
+
+    parts_tel = parse_participant_challenge_telemetry(ds.participants)
+    atlas = build_champion_mechanic_atlas(
+        static_mechanics,
+        parts_tel,
+        champion_profiles=clustering.champion_profiles,
+    )
+
+    benchmark = run_phase2a_benchmark(
+        ds,
+        static_mechanics,
+        clustering,
+        method=method,
+        n_splits=n_splits,
+        min_triplet_squads=min_triplet_squads,
+        random_state=random_state,
+    )
+
+    out_dir = settings.gold_dir_path / "research" / f"patch={patch}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    tables: dict[str, pl.DataFrame] = {
+        "champion_mechanics": atlas,
+        "phase2a_benchmark": benchmark.metrics,
+        "archetype_interactions": benchmark.archetype_interactions,
+        "mechanic_diagnostics": benchmark.mechanic_diagnostics,
+        "archetype_triplets": benchmark.archetype_triplets,
+    }
+    parquet_files: dict[str, Path] = {}
+    for name, df in tables.items():
+        path = out_dir / f"{name}.parquet"
+        if not df.is_empty():
+            df.write_parquet(path)
+            parquet_files[name] = path
+
+    md_text = render_phase2a_markdown(
+        patch=patch,
+        queue_id=queue_id,
+        coverage=coverage,
+        champion_mechanics=atlas,
+        benchmark=benchmark,
+    )
+    report_path = out_dir / "phase2a_report.md"
+    report_path.write_text(md_text, encoding="utf-8")
+
+    return Phase2AArtifacts(
+        patch=patch,
+        queue_id=queue_id,
+        output_dir=out_dir,
+        report_path=report_path,
+        parquet_files=parquet_files,
+        coverage=coverage,
+        champion_mechanics=atlas,
+        benchmark=benchmark,
     )

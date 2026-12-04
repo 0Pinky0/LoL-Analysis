@@ -530,6 +530,73 @@ def run_phase1(
     console.print(f"  Gold Parquet 输出数: {len(artifacts.parquet_files)} ({artifacts.output_dir})")
 
 
+@app.command("run-phase2a")
+def run_phase2a(
+    patch: str = typer.Option("16.23", "--patch", help="Target patch (default: 16.23)."),
+    queue_id: int = typer.Option(1750, "--queue", "-q", help="Target Arena queue ID (default: 1750 = 3x6 Arena)."),
+    method: str = typer.Option("gmm", "--method", help="Soft clustering method for archetype base: gmm or nmf."),
+    k: int = typer.Option(8, "--k", help="Archetype count K (default: 8 from Phase 1 model selection)."),
+    min_champ_games: int = typer.Option(30, "--min-champ-games", help="Minimum games per champion."),
+    min_triplet_squads: int = typer.Option(30, "--min-triplet-squads", help="Minimum squads per 3-archetype macro triplet."),
+    n_splits: int = typer.Option(5, "--folds", help="Match-grouped CV folds."),
+    residualize_placement: bool = typer.Option(
+        False,
+        "--residualize-placement/--no-residualize-placement",
+        help="Optionally residualize placement-sensitive behavioral ratios before clustering.",
+    ),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Run Phase 2A fine-grained champion mechanics, archetype interactions & non-linear M3/M4 benchmark."""
+    from lol_analysis.research.report import run_phase2a_pipeline
+
+    _configure_logging(verbose)
+    settings = _get_settings(config)
+
+    try:
+        artifacts = run_phase2a_pipeline(
+            settings,
+            patch=patch,
+            queue_id=queue_id,
+            method=method.lower(),
+            k=k,
+            min_champ_games=min_champ_games,
+            min_triplet_squads=min_triplet_squads,
+            n_splits=n_splits,
+            residualize_placement=residualize_placement,
+        )
+    except ValueError as exc:
+        console.print(f"[bold red]Phase 2A 运行中止[/bold red]: {exc}")
+        raise typer.Exit(code=1) from exc
+
+    cov = artifacts.coverage
+    console.print(
+        f"[bold green]Phase 2A 研究引擎完成[/bold green] | Patch: [cyan]{patch}[/cyan] (Queue {queue_id}) | "
+        f"对局: {cov['matches']:,} | 小队: {cov['subteams']:,} | K={artifacts.benchmark.k}"
+    )
+    bm_all = artifacts.benchmark.metrics.filter(artifacts.benchmark.metrics["slice"] == "all")
+    if not bm_all.is_empty():
+        _print_df_table(
+            bm_all.select(
+                [
+                    "model",
+                    "rmse",
+                    "delta_rmse_vs_m0",
+                    "delta_rmse_vs_m25",
+                    "r2",
+                    "roc_auc",
+                    "delta_auc_vs_m0",
+                    "brier_score",
+                    "p_val_vs_m0_mse",
+                    "p_val_vs_m25_mse",
+                ]
+            ),
+            f"Phase 2A 无泄漏 7 模型消融基准 (Match-Grouped {artifacts.benchmark.n_splits}-Fold CV)",
+        )
+    console.print(f"  报告路径: [cyan]{artifacts.report_path}[/cyan]")
+    console.print(f"  Gold Parquet 输出数: {len(artifacts.parquet_files)} ({artifacts.output_dir})")
+
+
 @app.command("serve")
 def serve(
     host: str | None = typer.Option(None, "--host", help="Bind host (default from settings: 127.0.0.1)."),
