@@ -126,6 +126,8 @@ class ArenaWebService:
         self._riot_client_factory = riot_client_factory
         self._lock = threading.RLock()
         self._conn = duckdb.connect(":memory:")
+        self._conn.execute("SET memory_limit='128MB';")
+        self._conn.execute("SET threads=1;")
         self._views: set[str] = set()
         self._player_cache = _TTLCache(ttl_seconds=settings.web.player_cache_ttl_seconds)
         self._live_match_cache = _TTLCache(
