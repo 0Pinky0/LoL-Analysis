@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import UTC, datetime
 from pathlib import Path
 
 import typer
@@ -17,6 +19,7 @@ from lol_analysis.static_data.sync import StaticDataSyncer
 from lol_analysis.storage.analytics_db import ArenaAnalyticsDB
 from lol_analysis.storage.raw_store import RawShardWriter
 from lol_analysis.storage.state_db import StateDB
+from lol_analysis.taxonomy.sync import ChampionTaxonomySyncer
 
 app = typer.Typer(
     name="lol-arena",
@@ -35,6 +38,18 @@ def _configure_logging(verbose: bool) -> None:
 
 def _get_settings(config: Path | None) -> Settings:
     return load_settings(config_path=config)
+
+
+def _parse_since_timestamp(since: str | None) -> int | None:
+    if not since:
+        return None
+    s = since.strip()
+    if s.isdigit():
+        return int(s)
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return int(dt.timestamp())
 
 
 @app.command("check-key")
@@ -63,15 +78,21 @@ def check_key(
 def sync_static(
     patch: str = typer.Option("latest", "--patch", help="Target patch (e.g. 16.23) or 'latest'."),
     force: bool = typer.Option(False, "--force", help="Re-download even if patch snapshot exists."),
+    with_taxonomy: bool = typer.Option(True, "--with-taxonomy/--no-with-taxonomy", help="Also build 3-source dim_champion_taxonomy."),
     config: Path | None = typer.Option(None, "--config", "-c", help="Optional path to settings.yaml."),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
-    """Sync Data Dragon + CommunityDragon static data (champions, Arena items, augments, queues)."""
+    """Sync Data Dragon + CommunityDragon static data (champions, Arena items, augments, queues, taxonomy)."""
     _configure_logging(verbose)
     settings = _get_settings(config)
     with StaticDataSyncer(settings) as syncer, StateDB(settings.state_db_path) as state_db:
         res = syncer.sync_patch(target_patch=patch, force=force)
         state_db.record_static_patch(res.patch, res.ddragon_version, res.cdragon_version)
+
+    tax_res = None
+    if with_taxonomy:
+        with ChampionTaxonomySyncer(settings) as tax_syncer:
+            tax_res = tax_syncer.sync(target_patch=res.patch, force_download=force)
 
     with ArenaAnalyticsDB(settings) as adb:
         views = adb.refresh_views()
@@ -85,7 +106,35 @@ def sync_static(
         f"  英雄: {res.champions_count} | 装备(含竞技场/棱彩): {res.items_count} | "
         f"海克斯强化: {res.augments_count} | 队列: {res.queues_count} | 召唤师技能: {res.summoner_spells_count}"
     )
+    if tax_res:
+        console.print(
+            f"  三源定位维表 (dim_champion_taxonomy): 总英雄 {tax_res.total_champions} | "
+            f"Meraki 匹配 {tax_res.meraki_matched} | 覆写 {tax_res.overridden_count} | "
+            f"旧版回退 {tax_res.fallback_count} | 缺失 Tag {tax_res.missing_tags_count}"
+        )
     console.print(f"  DuckDB 已刷新视图: {', '.join(views)}")
+
+
+@app.command("sync-taxonomy")
+def sync_taxonomy(
+    patch: str = typer.Option("latest", "--patch", help="Target patch (e.g. 16.23) or 'latest'."),
+    force_download: bool = typer.Option(False, "--force-download", help="Re-download CDragon/Meraki caches."),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Build dim_champion_taxonomy from DDragon + CDragon + Meraki + champion_overrides.yaml."""
+    _configure_logging(verbose)
+    settings = _get_settings(config)
+    with ChampionTaxonomySyncer(settings) as tax_syncer:
+        res = tax_syncer.sync(target_patch=patch, force_download=force_download)
+    with ArenaAnalyticsDB(settings) as adb:
+        adb.refresh_views()
+    console.print(
+        f"[bold green]英雄三源定位维表已更新[/bold green] | Patch: [cyan]{res.patch}[/cyan] | "
+        f"总数: {res.total_champions} | Meraki 匹配: {res.meraki_matched} | "
+        f"覆写: {res.overridden_count} | 回退: {res.fallback_count} | 缺 Tag: {res.missing_tags_count}"
+    )
+    console.print(f"  输出路径: {res.output_path}")
 
 
 @app.command("crawl")
@@ -96,6 +145,8 @@ def crawl(
     puuid: list[str] = typer.Option([], "--puuid", help="Seed encrypted PUUID(s) (repeatable)."),
     queue: list[int] = typer.Option([], "--queue", "-q", help="Arena queue ID(s), default from settings (1750 = 3x6 Arena)."),
     matches_per_player: int | None = typer.Option(None, "--per-player", help="Match IDs to inspect per player."),
+    patch_filter: str | None = typer.Option(None, "--patch-filter", help="Keep only matches from this patch (e.g. 16.23)."),
+    since: str | None = typer.Option(None, "--since", help="Only fetch matches after date/timestamp (e.g. 2026-11-19)."),
     auto_etl: bool = typer.Option(True, "--auto-etl/--no-auto-etl", help="Automatically sync new patches & build Silver/DuckDB views after crawl."),
     config: Path | None = typer.Option(None, "--config", "-c"),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
@@ -104,6 +155,7 @@ def crawl(
     _configure_logging(verbose)
     settings = _get_settings(config)
     settings.ensure_data_dirs()
+    start_ts = _parse_since_timestamp(since)
 
     try:
         with (
@@ -121,9 +173,9 @@ def crawl(
             def _log_progress(st) -> None:
                 if st.matches_fetched > 0 and (st.matches_fetched % 10 == 0 or st.matches_fetched == max_matches):
                     console.print(
-                        f"  [green]已抓取 {st.matches_fetched}/{max_matches} 局[/green] | "
+                        f"  [{st.platform.upper()}] [green]已抓取 {st.matches_fetched}/{max_matches} 局[/green] | "
                         f"查询玩家: {st.players_queried} | 发现新局 ID: {st.match_ids_discovered} | "
-                        f"新扩展斗魂玩家: {st.arena_players_discovered}"
+                        f"跳过非目标版本: {st.matches_skipped_patch}"
                     )
 
             stats = crawler.crawl(
@@ -133,6 +185,8 @@ def crawl(
                 seed_riot_ids=seed or None,
                 seed_puuids=puuid or None,
                 matches_per_player=matches_per_player,
+                start_time=start_ts,
+                patch_filter=patch_filter,
                 on_progress=_log_progress,
             )
     except RiotAuthError as exc:
@@ -141,8 +195,8 @@ def crawl(
 
     console.print(
         f"[bold green]抓取结束[/bold green] ({stats.stopped_reason}) | 平台: {stats.platform} | "
-        f"入库对局: [cyan]{stats.matches_fetched}[/cyan] | 发现玩家: {stats.arena_players_discovered} | "
-        f"涉及版本: {sorted(stats.patches_seen)}"
+        f"入库对局: [cyan]{stats.matches_fetched}[/cyan] | 跳过旧版本: {stats.matches_skipped_patch} | "
+        f"发现玩家: {stats.arena_players_discovered} | 涉及版本: {sorted(stats.patches_seen)}"
     )
 
     if auto_etl and stats.matches_fetched > 0:
@@ -159,6 +213,107 @@ def crawl(
             f"[bold green]Silver ETL & Gold 视图已更新[/bold green] | "
             f"对局: {etl_res.matches_written} | 参与者行: {etl_res.participants_written} | "
             f"海克斯行: {etl_res.augments_rows_written} | 视图数: {len(views)}"
+        )
+
+
+@app.command("crawl-multi")
+def crawl_multi(
+    platforms: str = typer.Option("kr,euw1,na1", "--platforms", help="Comma-separated platforms on distinct regional clusters."),
+    max_matches_per_platform: int = typer.Option(100, "--max-per-platform", "-n", help="Max new matches per platform."),
+    queue: list[int] = typer.Option([], "--queue", "-q", help="Arena queue ID(s), default 1750."),
+    patch_filter: str | None = typer.Option("16.23", "--patch-filter", help="Target patch filter (e.g. 16.23)."),
+    since: str | None = typer.Option("2026-11-19", "--since", help="Only fetch matches after YYYY-MM-DD or unix timestamp."),
+    matches_per_player: int | None = typer.Option(None, "--per-player", help="Match IDs inspected per player."),
+    auto_etl: bool = typer.Option(True, "--auto-etl/--no-auto-etl"),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Parallel multi-region Arena crawler (e.g. KR + EUW1 + NA1 simultaneously)."""
+    _configure_logging(verbose)
+    settings = _get_settings(config)
+    settings.ensure_data_dirs()
+    start_ts = _parse_since_timestamp(since)
+    plat_list = [p.strip().lower() for p in platforms.split(",") if p.strip()]
+    queues = queue or None
+
+    console.print(
+        f"[bold cyan]启动多服并行采集[/bold cyan] | 平台: {plat_list} | 每服目标: {max_matches_per_platform} 局 | "
+        f"版本过滤: {patch_filter or '不限'} | 起始时间: {since or '不限'}"
+    )
+
+    def _run_platform(plat: str):
+        with (
+            RiotClient.from_settings(settings) as client,
+            StateDB(settings.state_db_path) as state_db,
+        ):
+            writer = RawShardWriter(
+                raw_dir=settings.raw_dir_path,
+                state_db=state_db,
+                max_records_per_shard=settings.storage.raw_shard_max_records,
+                compression_level=settings.storage.zstd_compression_level,
+            )
+            crawler = ArenaCrawler(settings, client, state_db, writer)
+
+            def _prog(st) -> None:
+                if st.matches_fetched > 0 and (
+                    st.matches_fetched % 25 == 0 or st.matches_fetched == max_matches_per_platform
+                ):
+                    console.print(
+                        f"  [{plat.upper()}] 已抓取 {st.matches_fetched}/{max_matches_per_platform} 局 "
+                        f"(查人: {st.players_queried}, 跳过旧版本: {st.matches_skipped_patch})"
+                    )
+
+            return crawler.crawl(
+                platform=plat,
+                max_matches=max_matches_per_platform,
+                queue_ids=queues,
+                matches_per_player=matches_per_player,
+                start_time=start_ts,
+                patch_filter=patch_filter,
+                on_progress=_prog,
+            )
+
+    all_patches: set[str] = set()
+    total_fetched = 0
+    t_res = Table(title="多服并行采集汇总")
+    t_res.add_column("平台")
+    t_res.add_column("状态")
+    t_res.add_column("入库局数", justify="right")
+    t_res.add_column("跳过旧版本", justify="right")
+    t_res.add_column("新发现玩家", justify="right")
+
+    with ThreadPoolExecutor(max_workers=len(plat_list)) as pool:
+        futs = {pool.submit(_run_platform, plat): plat for plat in plat_list}
+        for fut in as_completed(futs):
+            plat = futs[fut]
+            st = fut.result()
+            total_fetched += st.matches_fetched
+            all_patches.update(st.patches_seen)
+            t_res.add_row(
+                plat.upper(),
+                st.stopped_reason,
+                str(st.matches_fetched),
+                str(st.matches_skipped_patch),
+                str(st.arena_players_discovered),
+            )
+
+    console.print(t_res)
+
+    if auto_etl and total_fetched > 0:
+        with StaticDataSyncer(settings) as syncer, StateDB(settings.state_db_path) as state_db:
+            for p in sorted(all_patches):
+                res = syncer.sync_patch(target_patch=p, force=False)
+                state_db.record_static_patch(res.patch, res.ddragon_version, res.cdragon_version)
+        with ChampionTaxonomySyncer(settings) as tax_syncer:
+            for p in sorted(all_patches):
+                tax_syncer.sync(target_patch=p, force_download=False)
+        etl_res = ArenaETL(settings).build_silver()
+        with ArenaAnalyticsDB(settings) as adb:
+            views = adb.refresh_views()
+            adb.export_gold_parquets()
+        console.print(
+            f"[bold green]Silver ETL & Gold 视图已刷新[/bold green] | "
+            f"总入库局: {etl_res.matches_written} | 参与者行: {etl_res.participants_written} | 视图数: {len(views)}"
         )
 
 

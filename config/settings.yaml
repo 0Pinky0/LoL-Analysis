@@ -23,17 +23,22 @@ arena:
   game_mode: "CHERRY"
   # Minimum match duration (seconds) to consider a non-remake valid match in analytics views
   min_valid_duration_seconds: 240
-  # Snowball BFS settings
-  matches_per_player_per_pass: 20
-  # Seed discovery via League-V4 when no manual Riot ID seeds are provided
+  # Snowball BFS settings (capped at 12 per player to reduce heavy-grinder sampling bias)
+  matches_per_player_per_pass: 12
+  # Stratified League-V4 seed tiers for broad MMR sampling
   default_seed_queue: "RANKED_SOLO_5x5"
   default_seed_tiers:
+    - ["SILVER", "I"]
     - ["GOLD", "I"]
     - ["PLATINUM", "I"]
     - ["EMERALD", "I"]
     - ["DIAMOND", "IV"]
   # Optional explicit Riot IDs ("GameName#TAG") to seed Arena crawl directly
   seed_riot_ids: []
+  # Extreme role-bending augment IDs flagged for sensitivity analysis (ADAPt, escAPADe, Draw Your Sword, Goliath, Tank Engine, Chauffeur, Back To Basics, Dual Wield)
+  role_bending_augment_ids: [4, 14, 41, 134, 205, 206, 225, 313]
+  # Confirmed Shardblade (碎片之刃) item ID for Stat Anvil ("锻体流") detection
+  shardblade_item_id: 220012
 
 static_data:
   # Primary display locale for DDragon & CDragon

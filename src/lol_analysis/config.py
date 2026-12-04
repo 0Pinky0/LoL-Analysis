@@ -47,10 +47,11 @@ class ArenaConfig(BaseModel):
     review_fallback_queue_ids: list[int] = Field(default_factory=lambda: [1740, 1700])
     game_mode: str = "CHERRY"
     min_valid_duration_seconds: int = 240
-    matches_per_player_per_pass: int = 20
+    matches_per_player_per_pass: int = 12
     default_seed_queue: str = "RANKED_SOLO_5x5"
     default_seed_tiers: list[tuple[str, str]] = Field(
         default_factory=lambda: [
+            ("SILVER", "I"),
             ("GOLD", "I"),
             ("PLATINUM", "I"),
             ("EMERALD", "I"),
@@ -58,6 +59,10 @@ class ArenaConfig(BaseModel):
         ]
     )
     seed_riot_ids: list[str] = Field(default_factory=list)
+    role_bending_augment_ids: list[int] = Field(
+        default_factory=lambda: [4, 14, 41, 134, 205, 206, 225, 313]
+    )
+    shardblade_item_id: int = 220012
 
 
 class StaticDataConfig(BaseModel):

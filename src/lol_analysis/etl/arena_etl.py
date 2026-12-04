@@ -85,6 +85,11 @@ def _extract_bans(teams: list[dict[str, Any]]) -> list[tuple[int, int]]:
     return bans
 
 
+ANVIL_AUX_ITEM_IDS: frozenset[int] = frozenset(range(220000, 220014))
+DEFAULT_SHARDBLADE_ID = 220012
+DEFAULT_ROLE_BENDING_AUGMENTS: frozenset[int] = frozenset({4, 14, 41, 134, 205, 206, 225, 313})
+
+
 # --- Explicit Arrow Schemas ---
 
 MATCHES_SCHEMA = pa.schema(
@@ -234,6 +239,23 @@ PARTICIPANTS_SCHEMA = pa.schema(
         ("item_6", pa.int32()),
         ("summoner_1_id", pa.int32()),
         ("summoner_2_id", pa.int32()),
+        # Arena research features: Stat Anvil ("锻体") orthogonal mode, role-bending augments & scale-invariant behavioral ratios
+        ("regular_item_count", pa.int16()),
+        ("has_shardblade", pa.bool_()),
+        ("build_mode", pa.string()),
+        ("has_role_bending_augment", pa.bool_()),
+        ("ability_uses", pa.int32()),
+        ("effective_heal_shield", pa.float64()),
+        ("phys_dmg_ratio", pa.float64()),
+        ("magic_dmg_ratio", pa.float64()),
+        ("true_dmg_ratio", pa.float64()),
+        ("team_dmg_share", pa.float64()),
+        ("team_tank_share", pa.float64()),
+        ("team_cc_share", pa.float64()),
+        ("team_heal_shield_share", pa.float64()),
+        ("mitigated_ratio", pa.float64()),
+        ("self_heal_ratio", pa.float64()),
+        ("kill_to_takedown_ratio", pa.float64()),
         ("missions_json", pa.string()),
         ("challenges_json", pa.string()),
     ]
@@ -297,6 +319,9 @@ class ETLResult:
 def parse_arena_match(
     payload: dict[str, Any],
     min_valid_duration: int = 240,
+    *,
+    shardblade_item_id: int = DEFAULT_SHARDBLADE_ID,
+    role_bending_augment_ids: frozenset[int] | set[int] = DEFAULT_ROLE_BENDING_AUGMENTS,
 ) -> tuple[
     dict[str, Any],
     list[dict[str, Any]],
@@ -380,12 +405,28 @@ def parse_arena_match(
 
     # Build subteam rows, pairwise synergy rows, and teammate lookups
     teammates_by_pid: dict[int, list[tuple[int, str]]] = {}
+    subteam_totals: dict[int, dict[str, float]] = {}
     subteam_rows: list[dict[str, Any]] = []
     synergy_pair_rows: list[dict[str, Any]] = []
 
     for st_id, members in sorted(by_subteam.items()):
         if st_id <= 0:
             continue
+
+        st_dmg = sum(_safe_int(m.get("totalDamageDealtToChampions"), 0) for m in members)
+        st_tank = sum(_safe_int(m.get("totalDamageTaken"), 0) for m in members)
+        st_cc = sum(_safe_int(m.get("timeCCingOthers"), 0) for m in members)
+        st_hs = sum(
+            _safe_int(m.get("totalHealsOnTeammates"), 0)
+            + _safe_int(m.get("totalDamageShieldedOnTeammates"), 0)
+            for m in members
+        )
+        subteam_totals[st_id] = {
+            "dmg": float(st_dmg),
+            "tank": float(st_tank),
+            "cc": float(st_cc),
+            "hs": float(st_hs),
+        }
 
         # Map each participant to all of their teammates (2 teammates in 3x6, 1 in 2x8)
         for m in members:
@@ -523,11 +564,57 @@ def parse_arena_match(
             }
 
         raw_challenges = p.get("challenges")
+        challenges_dict = raw_challenges if isinstance(raw_challenges, dict) else {}
         challenges_json = (
-            json.dumps(raw_challenges, ensure_ascii=False)
-            if isinstance(raw_challenges, dict)
-            else "{}"
+            json.dumps(challenges_dict, ensure_ascii=False) if challenges_dict else "{}"
         )
+
+        # Orthogonal Stat Anvil ("锻体") & role-bending augment detection
+        inv_slots = items[:6]
+        has_shardblade = shardblade_item_id in inv_slots
+        regular_item_count = sum(
+            1 for iid in inv_slots if iid > 0 and iid not in ANVIL_AUX_ITEM_IDS
+        )
+        gold_spent = _safe_int(p.get("goldSpent"), 0)
+        if has_shardblade:
+            build_mode = "shardblade_confirmed"
+        elif regular_item_count <= 1 and gold_spent >= 4000:
+            build_mode = "anvil_attempt"
+        else:
+            build_mode = "standard"
+
+        has_role_bending = any(aid in role_bending_augment_ids for aid in augs if aid > 0)
+
+        # Scale- & survival-duration-invariant squad-relative behavioral ratios
+        dmg_total = _safe_int(p.get("totalDamageDealtToChampions"), 0)
+        dmg_phys = _safe_int(p.get("physicalDamageDealtToChampions"), 0)
+        dmg_magic = _safe_int(p.get("magicDamageDealtToChampions"), 0)
+        dmg_true = _safe_int(p.get("trueDamageDealtToChampions"), 0)
+        dmg_denom = float(dmg_total) if dmg_total > 0 else 1.0
+
+        dmg_taken = _safe_int(p.get("totalDamageTaken"), 0)
+        dmg_mitigated = _safe_int(p.get("damageSelfMitigated"), 0)
+        total_heal = _safe_int(p.get("totalHeal"), 0)
+        heals_mates = _safe_int(p.get("totalHealsOnTeammates"), 0)
+        shields_mates = _safe_int(p.get("totalDamageShieldedOnTeammates"), 0)
+        time_cc = _safe_int(p.get("timeCCingOthers"), 0)
+        kills = _safe_int(p.get("kills"), 0)
+        assists = _safe_int(p.get("assists"), 0)
+
+        st_tot = subteam_totals.get(st_id, {"dmg": 0.0, "tank": 0.0, "cc": 0.0, "hs": 0.0})
+        team_dmg_share = (dmg_total / st_tot["dmg"]) if st_tot["dmg"] > 0 else 0.0
+        team_tank_share = (dmg_taken / st_tot["tank"]) if st_tot["tank"] > 0 else 0.0
+        team_cc_share = (time_cc / st_tot["cc"]) if st_tot["cc"] > 0 else 0.0
+        team_hs_share = ((heals_mates + shields_mates) / st_tot["hs"]) if st_tot["hs"] > 0 else 0.0
+
+        ability_uses = _safe_int(challenges_dict.get("abilityUses"), 0)
+        eff_hs = _safe_float(
+            challenges_dict.get("effectiveHealAndShielding"),
+            float(heals_mates + shields_mates),
+        )
+        mitigated_ratio = dmg_mitigated / (dmg_taken + 1.0)
+        self_heal_ratio = max(0, total_heal - heals_mates) / (dmg_taken + 1.0)
+        kill_to_takedown = kills / max(kills + assists, 1)
 
         participant_rows.append(
             {
@@ -554,23 +641,21 @@ def parse_arena_match(
                 "partner_puuid": partner_puuid,
                 "teammate_champion_ids_json": json.dumps(mate_cids),
                 "teammate_puuids_json": json.dumps(mate_puuids),
-                "kills": _safe_int(p.get("kills"), 0),
+                "kills": kills,
                 "deaths": _safe_int(p.get("deaths"), 0),
-                "assists": _safe_int(p.get("assists"), 0),
+                "assists": assists,
                 "gold_earned": _safe_int(p.get("goldEarned"), 0),
-                "gold_spent": _safe_int(p.get("goldSpent"), 0),
-                "damage_to_champions": _safe_int(p.get("totalDamageDealtToChampions"), 0),
-                "physical_damage_to_champions": _safe_int(
-                    p.get("physicalDamageDealtToChampions"), 0
-                ),
-                "magic_damage_to_champions": _safe_int(p.get("magicDamageDealtToChampions"), 0),
-                "true_damage_to_champions": _safe_int(p.get("trueDamageDealtToChampions"), 0),
-                "damage_taken": _safe_int(p.get("totalDamageTaken"), 0),
-                "damage_self_mitigated": _safe_int(p.get("damageSelfMitigated"), 0),
-                "total_heal": _safe_int(p.get("totalHeal"), 0),
-                "heals_on_teammates": _safe_int(p.get("totalHealsOnTeammates"), 0),
-                "shielded_on_teammates": _safe_int(p.get("totalDamageShieldedOnTeammates"), 0),
-                "time_ccing_others": _safe_int(p.get("timeCCingOthers"), 0),
+                "gold_spent": gold_spent,
+                "damage_to_champions": dmg_total,
+                "physical_damage_to_champions": dmg_phys,
+                "magic_damage_to_champions": dmg_magic,
+                "true_damage_to_champions": dmg_true,
+                "damage_taken": dmg_taken,
+                "damage_self_mitigated": dmg_mitigated,
+                "total_heal": total_heal,
+                "heals_on_teammates": heals_mates,
+                "shielded_on_teammates": shields_mates,
+                "time_ccing_others": time_cc,
                 "time_played_sec": _safe_int(p.get("timePlayed"), game_duration_sec),
                 "time_spent_dead": _safe_int(p.get("totalTimeSpentDead"), 0),
                 "double_kills": _safe_int(p.get("doubleKills"), 0),
@@ -592,6 +677,22 @@ def parse_arena_match(
                 "item_6": items[6],
                 "summoner_1_id": _safe_int(p.get("summoner1Id"), 0),
                 "summoner_2_id": _safe_int(p.get("summoner2Id"), 0),
+                "regular_item_count": regular_item_count,
+                "has_shardblade": has_shardblade,
+                "build_mode": build_mode,
+                "has_role_bending_augment": has_role_bending,
+                "ability_uses": ability_uses,
+                "effective_heal_shield": eff_hs,
+                "phys_dmg_ratio": round(dmg_phys / dmg_denom, 4) if dmg_total > 0 else 0.0,
+                "magic_dmg_ratio": round(dmg_magic / dmg_denom, 4) if dmg_total > 0 else 0.0,
+                "true_dmg_ratio": round(dmg_true / dmg_denom, 4) if dmg_total > 0 else 0.0,
+                "team_dmg_share": round(team_dmg_share, 4),
+                "team_tank_share": round(team_tank_share, 4),
+                "team_cc_share": round(team_cc_share, 4),
+                "team_heal_shield_share": round(team_hs_share, 4),
+                "mitigated_ratio": round(mitigated_ratio, 4),
+                "self_heal_ratio": round(self_heal_ratio, 4),
+                "kill_to_takedown_ratio": round(kill_to_takedown, 4),
                 "missions_json": json.dumps(missions_norm),
                 "challenges_json": challenges_json,
             }
@@ -675,6 +776,8 @@ class ArenaETL:
         items_by_patch: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
         min_dur = self.settings.arena.min_valid_duration_seconds
+        shardblade_id = self.settings.arena.shardblade_item_id
+        role_bending_ids = frozenset(self.settings.arena.role_bending_augment_ids)
 
         for shard_path in shards:
             for payload in iter_raw_shard(shard_path):
@@ -687,7 +790,10 @@ class ArenaETL:
                 seen_match_ids.add(mid)
 
                 m_row, b_rows, st_rows, pair_rows, p_rows, a_rows, i_rows = parse_arena_match(
-                    payload, min_valid_duration=min_dur
+                    payload,
+                    min_valid_duration=min_dur,
+                    shardblade_item_id=shardblade_id,
+                    role_bending_augment_ids=role_bending_ids,
                 )
                 patch = m_row["patch"]
                 matches_by_patch[patch].append(m_row)

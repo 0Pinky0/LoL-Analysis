@@ -12,6 +12,7 @@ from lol_analysis.config import Settings
 
 SILVER_TABLES = [
     "dim_champions",
+    "dim_champion_taxonomy",
     "dim_items",
     "dim_augments",
     "dim_queues",

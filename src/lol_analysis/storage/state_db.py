@@ -93,10 +93,11 @@ class StateDB:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(db_path))
+        self._conn = sqlite3.connect(str(db_path), timeout=30.0)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._conn.execute("PRAGMA busy_timeout=30000;")
         self._conn.executescript(SCHEMA_SQL)
         self._conn.commit()
 
@@ -247,18 +248,27 @@ class StateDB:
         platform: str,
         limit: int = 20,
         max_retries: int = 3,
+        queue_ids: list[int] | None = None,
     ) -> list[MatchTask]:
+        params: list[Any] = [platform, max_retries]
+        queue_clause = ""
+        if queue_ids:
+            placeholders = ",".join("?" for _ in queue_ids)
+            queue_clause = f"AND (queue_id IN ({placeholders}) OR queue_id IS NULL)"
+            params.extend(int(q) for q in queue_ids)
+        params.append(limit)
         rows = self._conn.execute(
-            """
+            f"""
             SELECT match_id, platform, regional, queue_id, retry_count
             FROM crawl_matches
             WHERE platform = ?
               AND status IN ('pending', 'failed')
               AND retry_count < ?
+              {queue_clause}
             ORDER BY status ASC, discovered_at ASC
             LIMIT ?
             """,
-            (platform, max_retries, limit),
+            params,
         ).fetchall()
         return [
             MatchTask(

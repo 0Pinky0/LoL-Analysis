@@ -44,6 +44,7 @@ class CrawlStats:
     match_ids_discovered: int = 0
     matches_fetched: int = 0
     matches_skipped_non_arena: int = 0
+    matches_skipped_patch: int = 0
     matches_failed: int = 0
     arena_players_discovered: int = 0
     patches_seen: set[str] = field(default_factory=set)
@@ -104,22 +105,25 @@ class ArenaCrawler:
         self,
         platform: str,
         page: int = 1,
-        max_tiers: int = 2,
+        max_tiers: int = 5,
     ) -> int:
-        """Pull active players from League-V4 mid/high tiers to discover first Arena matches."""
+        """Pull active players from stratified League-V4 tiers to discover broad Arena matches."""
         regional = platform_to_regional(platform)
         queue = self.settings.arena.default_seed_queue
         tiers = self.settings.arena.default_seed_tiers[:max_tiers]
         total_added = 0
-        for tier, division in tiers:
+        for tier_idx, (tier, division) in enumerate(tiers):
             entries = self.client.get_league_entries(platform, queue, tier, division, page=page)
-            players = [{"puuid": e["puuid"]} for e in entries if e.get("puuid")]
+            # Sample up to 60 evenly spaced players per tier so seeds span all 5 tiers immediately
+            step = max(1, len(entries) // 60) if len(entries) > 60 else 1
+            sampled = entries[::step][:60]
+            players = [{"puuid": e["puuid"]} for e in sampled if e.get("puuid")]
             added = self.state_db.upsert_players(
                 players,
                 platform=platform,
                 regional=regional,
-                source="league_seed",
-                priority=10,
+                source=f"league_seed_{tier.lower()}",
+                priority=10 + (tier_idx % 3),
             )
             total_added += added
             logger.info(
@@ -142,6 +146,8 @@ class ArenaCrawler:
         seed_puuids: list[str] | None = None,
         matches_per_player: int | None = None,
         start_time: int | None = None,
+        end_time: int | None = None,
+        patch_filter: str | None = None,
         flush_every: int = 10,
         on_progress: Callable[[CrawlStats], None] | None = None,
     ) -> CrawlStats:
@@ -149,9 +155,11 @@ class ArenaCrawler:
         regional = platform_to_regional(plat)
         queues = queue_ids or self.settings.arena.queue_ids
         per_player = matches_per_player or self.settings.arena.matches_per_player_per_pass
+        norm_patch_filter = normalize_patch(patch_filter) if patch_filter else None
 
         stats = CrawlStats(platform=plat, regional=regional)
         buffer_by_patch: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        seen_in_run: set[str] = set()
 
         def flush_buffers() -> None:
             for patch_key, payloads in list(buffer_by_patch.items()):
@@ -219,13 +227,18 @@ class ArenaCrawler:
 
             while stats.matches_fetched < max_matches:
                 remaining = max_matches - stats.matches_fetched
-                pending = self.state_db.get_pending_matches(plat, limit=min(20, remaining))
+                pending = self.state_db.get_pending_matches(
+                    plat, limit=min(20, remaining), queue_ids=queues
+                )
 
                 if pending:
                     empty_discovery_rounds = 0
                     for task in pending:
                         if stats.matches_fetched >= max_matches:
                             break
+                        if task.match_id in seen_in_run:
+                            continue
+                        seen_in_run.add(task.match_id)
                         try:
                             payload = self.client.get_match(regional, task.match_id)
                         except RiotNotFoundError as exc:
@@ -256,6 +269,14 @@ class ArenaCrawler:
                             continue
 
                         patch = normalize_patch(str(info.get("gameVersion", "unknown")))
+                        if norm_patch_filter and patch != norm_patch_filter:
+                            self.state_db.mark_match_skipped(
+                                task.match_id,
+                                f"Filtered patch={patch} (target={norm_patch_filter})",
+                            )
+                            stats.matches_skipped_patch += 1
+                            continue
+
                         stats.patches_seen.add(patch)
                         buffer_by_patch[patch].append(payload)
                         stats.matches_fetched += 1
@@ -266,6 +287,9 @@ class ArenaCrawler:
 
                         if on_progress:
                             on_progress(stats)
+                    # Always flush at the end of a pending batch so SQLite marks fetched
+                    # before the next get_pending_matches() call (prevents duplicate fetches)
+                    flush_buffers()
                     continue
 
                 # Need to discover more Arena match IDs from our player pool
@@ -295,6 +319,7 @@ class ArenaCrawler:
                                 start=0,
                                 count=per_player,
                                 start_time=start_time,
+                                end_time=end_time,
                             )
                         except RiotNotFoundError:
                             continue
@@ -326,7 +351,7 @@ class ArenaCrawler:
 
                 if discovered_in_round == 0:
                     empty_discovery_rounds += 1
-                    if empty_discovery_rounds >= 5:
+                    if empty_discovery_rounds >= 10:
                         stats.stopped_reason = "no_arena_matches_found"
                         break
 

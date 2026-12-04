@@ -1,0 +1,64 @@
+# Declarative Champion Taxonomy Overrides (version-controlled & auditable)
+#
+# Use this file to:
+# 1. Backfill brand-new champions that Meraki Analytics has not indexed yet.
+# 2. Override individual champions whose official Riot subclass/tags you want to adjust.
+#
+# Allowed subclasses (Modern 13-subclass Riot taxonomy):
+#   CONTROLLER: ENCHANTER, CATCHER
+#   FIGHTER:    JUGGERNAUT, DIVER
+#   MAGE:       BURST, BATTLEMAGE, ARTILLERY
+#   MARKSMAN:   MARKSMAN
+#   SLAYER:     ASSASSIN, SKIRMISHER
+#   TANK:       VANGUARD, WARDEN
+#   SPECIALIST: SPECIALIST
+
+overrides:
+  805:
+    champion_key: "Locke"
+    subclass_primary: "ASSASSIN"
+    subclass_secondary: "BURST"
+    adaptive_type: "MAGIC_DAMAGE"
+    override_reason: "Backfill missing Meraki entry (Patch 16.23): melee magic assassin/burst kit (CDragon roles=assassin/mage, tags=Burst/Mobile)."
+
+  904:
+    champion_key: "Zaahen"
+    subclass_primary: "DIVER"
+    subclass_secondary: "JUGGERNAUT"
+    tag_primary_zh: "陷阵"
+    tag_secondary_zh: "自我治疗"
+    tag_primary_en: "Engage"
+    tag_secondary_en: "Self-Healing"
+    adaptive_type: "PHYSICAL_DAMAGE"
+    override_reason: "Backfill missing Meraki & empty CDragon tags (Patch 16.23): melee AD Darkin fighter with E dash, W pull, R dive heal, and revive passive."
+
+  # True dual-subclass hybrids where official Riot primary subclass is MARKSMAN or ASSASSIN
+  107:
+    champion_key: "Rengar"
+    subclass_primary: "ASSASSIN"
+    subclass_secondary: "DIVER"
+    override_reason: "Official dual Slayer(Assassin) + Fighter(Diver) hybrid."
+
+  110:
+    champion_key: "Varus"
+    subclass_primary: "MARKSMAN"
+    subclass_secondary: "ARTILLERY"
+    override_reason: "Official dual Marksman + Mage(Artillery) hybrid."
+
+  202:
+    champion_key: "Jhin"
+    subclass_primary: "MARKSMAN"
+    subclass_secondary: "CATCHER"
+    override_reason: "Official dual Marksman + Controller(Catcher) hybrid."
+
+  235:
+    champion_key: "Senna"
+    subclass_primary: "MARKSMAN"
+    subclass_secondary: "ENCHANTER"
+    override_reason: "Official dual Marksman + Controller(Enchanter) hybrid."
+
+  555:
+    champion_key: "Pyke"
+    subclass_primary: "ASSASSIN"
+    subclass_secondary: "CATCHER"
+    override_reason: "Official dual Slayer(Assassin) + Controller(Catcher) hybrid."
