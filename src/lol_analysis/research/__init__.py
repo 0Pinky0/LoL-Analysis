@@ -1,5 +1,26 @@
 """Phase 1–2A Arena champion taxonomy, fine-grained mechanics & non-linear 3x6 squad modeling."""
 
+from lol_analysis.research.advisor import (
+    ArenaSquadAdvisor,
+    BlueprintSuggestion,
+    CandidateRecommendation,
+    RecommendationResult,
+    SinglePickRecommendation,
+    SquadEvaluation,
+    SwapSuggestion,
+    train_advisor_payload,
+)
+from lol_analysis.research.anvil import (
+    AnvilCandidateRec,
+    AnvilRecommendationResult,
+    AnvilSquadAssignment,
+    AnvilStudyArtifacts,
+    StatAnvilAdvisor,
+    compute_champion_anvil_profiles,
+    render_anvil_markdown,
+    run_anvil_study_pipeline,
+    train_anvil_payload,
+)
 from lol_analysis.research.benchmark import (
     BenchmarkOutput,
     compute_excess_synergy_pairs,
@@ -50,18 +71,35 @@ from lol_analysis.research.report import (
 )
 
 __all__ = [
+    "AnvilCandidateRec",
+    "AnvilRecommendationResult",
+    "AnvilSquadAssignment",
+    "AnvilStudyArtifacts",
+    "ArenaSquadAdvisor",
     "BenchmarkOutput",
+    "BlueprintSuggestion",
     "CORE_BEHAVIOR_FEATURES",
+    "CandidateRecommendation",
     "ClusteringOutput",
     "FEATURE_LABELS_ZH",
     "Phase1Artifacts",
     "Phase2AArtifacts",
     "Phase2ABenchmarkOutput",
+    "RecommendationResult",
     "ResearchDataset",
     "SQUAD_MECHANIC_FEATURE_NAMES",
     "SQUAD_MECHANIC_LABELS_ZH",
     "STATIC_MECHANIC_FEATURES",
+    "SinglePickRecommendation",
+    "SquadEvaluation",
+    "StatAnvilAdvisor",
+    "SwapSuggestion",
     "TELEMETRY_MECHANIC_FEATURES",
+    "compute_champion_anvil_profiles",
+    "render_anvil_markdown",
+    "run_anvil_study_pipeline",
+    "train_advisor_payload",
+    "train_anvil_payload",
     "aggregate_champion_telemetry_lookup",
     "build_champion_mechanic_atlas",
     "build_squad_mechanic_features",
