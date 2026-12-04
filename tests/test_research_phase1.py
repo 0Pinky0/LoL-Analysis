@@ -282,28 +282,30 @@ def _make_synthetic_dataset(n_matches: int = 36, seed: int = 123) -> ResearchDat
 def test_orthogonal_item_profiles_and_premade_flags() -> None:
     participants = pl.DataFrame(
         {
-            "match_id": ["M1", "M1", "M2", "M2"],
-            "participant_id": [1, 2, 1, 2],
-            "subteam_id": [1, 1, 1, 1],
-            "puuid": ["P1", "P2", "P1", "P2"],
-            "build_mode": ["standard", "shardblade_confirmed", "standard", "anvil_attempt"],
+            "match_id": ["M1", "M1", "M2", "M2", "M2"],
+            "participant_id": [1, 2, 1, 2, 3],
+            "subteam_id": [1, 1, 1, 1, 1],
+            "puuid": ["P1", "P2", "P1", "P2", "P3"],
+            "build_mode": ["standard", "shardblade_confirmed", "standard", "anvil_attempt", "standard"],
         }
     )
     items_fact = pl.DataFrame(
         {
-            "match_id": ["M1", "M1", "M2"],
-            "participant_id": [1, 2, 1],
-            "item_slot": [0, 0, 0],
-            "item_id": [3089, 220012, 3075],
+            "match_id": ["M1", "M1", "M2", "M2", "M2"],
+            "participant_id": [1, 2, 1, 3, 3],
+            "item_slot": [0, 0, 0, 0, 1],
+            "item_id": [3089, 220012, 3075, 226617, 223107],
         }
     )
     dim_items = pl.DataFrame(
         {
-            "item_id": [3089, 220012, 3075],
+            "item_id": [3089, 220012, 3075, 226617, 223107],
             "categories_json": [
                 json.dumps(["SpellDamage", "MagicPenetration"]),
                 json.dumps([]),
                 json.dumps(["Health", "Armor"]),
+                json.dumps(["Health", "SpellDamage", "ManaRegen"]),
+                json.dumps(["Health", "ManaRegen"]),
             ],
         }
     )
@@ -314,11 +316,12 @@ def test_orthogonal_item_profiles_and_premade_flags() -> None:
         "shardblade_confirmed",
         "tank_frontline",
         "anvil_attempt",
+        "support_utility",
     ]
 
     with_premade = detect_premade_flags(with_items, min_cooccurrences=2)
-    assert with_premade["is_likely_premade"].to_list() == [True, True, True, True]
-    assert with_premade["max_teammate_cooccur"].to_list() == [2, 2, 2, 2]
+    assert with_premade["is_likely_premade"].to_list() == [True, True, True, True, False]
+    assert with_premade["max_teammate_cooccur"].to_list() == [2, 2, 2, 2, 1]
 
 
 def test_enrich_behavioral_features_and_residualization() -> None:

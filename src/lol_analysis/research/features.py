@@ -66,7 +66,7 @@ _ITEM_CAT_MAP: dict[str, str] = {
     "CriticalStrike": "crit_as",
     "AttackSpeed": "crit_as",
     "OnHit": "crit_as",
-    "Health": "tank",
+    "Health": "hp",
     "Armor": "tank",
     "SpellBlock": "tank",
     "MagicResist": "tank",
@@ -96,14 +96,21 @@ def _classify_item_categories(cat_counts: dict[str, int], build_mode: str) -> st
     ad = cat_counts.get("ad", 0)
     crit_as = cat_counts.get("crit_as", 0)
     tank = cat_counts.get("tank", 0)
+    hp = cat_counts.get("hp", 0)
     sup = cat_counts.get("support", 0)
 
+    # Enchanter/support items in Arena almost uniquely carry ManaRegen/Aura alongside Health/AP;
+    # separating raw `hp` from resistances (`tank`) prevents Moonstone/Redemption/Rylai builds
+    # from being mislabeled as `tank_frontline`.
+    if sup >= 2 and sup >= tank:
+        return "support_utility"
+
     scores = {
-        "ap_caster": ap,
+        "ap_caster": ap + 0.2 * hp,
         "ad_crit_as": crit_as + 0.4 * ad,
-        "ad_bruiser": ad + 0.35 * tank,
-        "tank_frontline": tank * 1.1,
-        "support_utility": sup * 1.4 + 0.3 * ap,
+        "ad_bruiser": ad + 0.35 * hp + 0.25 * tank,
+        "tank_frontline": tank * 1.25 + hp * 0.55,
+        "support_utility": sup * 2.1 + (0.25 * ap if sup > 0 else 0.0),
     }
     best_label, best_val = max(scores.items(), key=lambda kv: kv[1])
     if best_val <= 0:
