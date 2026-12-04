@@ -15,38 +15,250 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from itertools import combinations
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import polars as pl
-from sklearn.linear_model import RidgeCV
-from sklearn.model_selection import GroupKFold
-from sklearn.preprocessing import StandardScaler
 
 from lol_analysis.config import Settings
-from lol_analysis.research.benchmark import (
-    _compute_eb_champ_strength,
-    _extract_squad_champs,
-    _m0_features,
-    _m0_nested_oof_train_features,
-    compute_excess_synergy_pairs,
-)
-from lol_analysis.research.clustering import run_soft_clustering_study
-from lol_analysis.research.features import ResearchDataset, load_research_dataset
-from lol_analysis.research.mechanics import (
-    SQUAD_MECHANIC_FEATURE_NAMES,
-    STATIC_MECHANIC_FEATURES,
-    TELEMETRY_MECHANIC_FEATURES,
-    aggregate_champion_telemetry_lookup,
-    build_squad_mechanic_features,
-    build_static_mechanic_lookup,
-    load_static_champion_mechanics,
-    parse_participant_challenge_telemetry,
-)
-from lol_analysis.research.phase2a import (
-    _archetype_pairwise_interactions,
-    compute_archetype_interaction_matrix,
-)
+
+if TYPE_CHECKING:
+    import polars as pl
+
+    from lol_analysis.research.features import ResearchDataset
+
+# Keep inference-time constants & pure-NumPy feature builders local so serving `advisor_model.json`
+# in memory-constrained environments (e.g. 961 MiB web server) requires ONLY `numpy` (no sklearn/scipy!).
+_STATIC_MECHANIC_FEATURES: list[str] = [
+    "playstyle_damage",
+    "playstyle_durability",
+    "playstyle_cc",
+    "playstyle_mobility",
+    "playstyle_utility",
+    "style_spell_ratio",
+    "attack_range_norm",
+    "kit_hard_cc_spells",
+    "kit_knockup_displace",
+    "kit_ally_heal_shield",
+    "kit_ally_buff_save",
+    "kit_self_sustain",
+    "kit_mobility_spells",
+    "kit_invuln_untargetable",
+    "kit_percent_hp_or_true",
+    "kit_execute_reset",
+    "kit_aoe_spell_count",
+    "kit_max_spell_range_norm",
+    "kit_base_ehp_lvl18_norm",
+]
+
+_TELEMETRY_MECHANIC_FEATURES: list[str] = [
+    "tel_immob_per_min",
+    "tel_pick_cc_per_min",
+    "tel_displace_per_min",
+    "tel_skillshot_hit_per_min",
+    "tel_dodge_agility_per_min",
+    "tel_frontline_survive",
+    "tel_ally_save_rate",
+    "tel_solo_kill_rate",
+    "tel_phys_ratio",
+    "tel_magic_ratio",
+    "tel_true_ratio",
+    "tel_mate_hs_ratio",
+]
+
+_SQUAD_MECHANIC_FEATURE_NAMES: list[str] = [
+    "sq_hard_cc_sum",
+    "sq_hard_cc_max",
+    "sq_knockup_count",
+    "sq_ally_hs_count",
+    "sq_double_ally_hs",
+    "sq_ally_buff_save_count",
+    "sq_self_sustain_sum",
+    "sq_invuln_count",
+    "sq_anti_tank_count",
+    "sq_anti_tank_has",
+    "sq_execute_reset_count",
+    "sq_aoe_sum",
+    "sq_aoe_max",
+    "sq_mobility_sum",
+    "sq_mobility_min",
+    "sq_durability_sum",
+    "sq_durability_max",
+    "sq_durability_min",
+    "sq_durability_std",
+    "sq_ehp_max",
+    "sq_ehp_mean",
+    "sq_range_mean",
+    "sq_range_max",
+    "sq_range_min",
+    "sq_range_spread",
+    "sq_max_spell_range_max",
+    "sq_max_spell_range_mean",
+    "sq_style_spell_mean",
+    "sq_style_spell_std",
+    "sq_playstyle_dmg_sum",
+    "sq_playstyle_cc_sum",
+    "sq_playstyle_util_sum",
+    "sq_phys_mean",
+    "sq_magic_mean",
+    "sq_true_mean",
+    "sq_dmg_type_entropy",
+    "sq_tel_immob_sum",
+    "sq_tel_immob_max",
+    "sq_tel_pick_cc_sum",
+    "sq_tel_displace_max",
+    "sq_tel_skillshot_sum",
+    "sq_tel_dodge_mean",
+    "sq_tel_frontline_max",
+    "sq_tel_frontline_sum",
+    "sq_tel_ally_save_max",
+    "sq_tel_mate_hs_max",
+    "sq_tel_mate_hs_second",
+    "sq_tel_solo_kill_max",
+]
+
+
+def _norm_entropy_np(probs: np.ndarray) -> float:
+    k = len(probs)
+    if k <= 1:
+        return 0.0
+    p = np.clip(probs, 1e-12, 1.0)
+    p = p / p.sum()
+    return float(-np.sum(p * np.log(p)) / np.log(k))
+
+
+def _m0_features_np(
+    squad_champs: list[list[int]],
+    eb_lookup: dict[int, tuple[float, float]],
+    global_place: float,
+    global_win: float,
+) -> np.ndarray:
+    rows: list[list[float]] = []
+    for cids in squad_champs:
+        vals = [eb_lookup.get(c, (global_place, global_win)) for c in cids] or [
+            (global_place, global_win)
+        ]
+        places = np.array([v[0] for v in vals], dtype=np.float64)
+        wins = np.array([v[1] for v in vals], dtype=np.float64)
+        rows.append(
+            [
+                float(places.mean()),
+                float(places.min()),
+                float(places.max()),
+                float(places.std()),
+                float(wins.mean()),
+                float(wins.min()),
+                float(wins.max()),
+                float(wins.std()),
+            ]
+        )
+    return np.asarray(rows, dtype=np.float64)
+
+
+def _arch_pairwise_np(
+    squad_champs: list[list[int]],
+    arch_lookup: dict[int, tuple[np.ndarray, float]],
+    global_vec: np.ndarray,
+) -> np.ndarray:
+    k = len(global_vec)
+    pairs = [(a, b) for a in range(k) for b in range(a, k)]
+    out = np.zeros((len(squad_champs), len(pairs)), dtype=np.float64)
+    for row_i, cids in enumerate(squad_champs):
+        vecs = [arch_lookup.get(c, (global_vec, 0.0))[0] for c in cids]
+        if len(vecs) < 2:
+            continue
+        mat = np.zeros((k, k), dtype=np.float64)
+        for u in range(len(vecs)):
+            for v in range(u + 1, len(vecs)):
+                mat += np.outer(vecs[u], vecs[v])
+        for col_i, (a, b) in enumerate(pairs):
+            out[row_i, col_i] = mat[a, a] if a == b else mat[a, b] + mat[b, a]
+    return out
+
+
+def _squad_mech_features_np(
+    squad_champs: list[list[int]],
+    static_lookup: dict[int, np.ndarray],
+    static_fallback: np.ndarray,
+    tel_lookup: dict[int, np.ndarray],
+    tel_fallback: np.ndarray,
+) -> np.ndarray:
+    s_idx = {name: i for i, name in enumerate(_STATIC_MECHANIC_FEATURES)}
+    t_idx = {name: i for i, name in enumerate(_TELEMETRY_MECHANIC_FEATURES)}
+    out = np.zeros((len(squad_champs), len(_SQUAD_MECHANIC_FEATURE_NAMES)), dtype=np.float64)
+    for row_i, cids in enumerate(squad_champs):
+        if not cids:
+            s_mat = static_fallback[None, :]
+            t_mat = tel_fallback[None, :]
+        else:
+            s_mat = np.vstack([static_lookup.get(c, static_fallback) for c in cids])
+            t_mat = np.vstack([tel_lookup.get(c, tel_fallback) for c in cids])
+
+        ally_hs_cnt = float(s_mat[:, s_idx["kit_ally_heal_shield"]].sum())
+        anti_tank_cnt = float(s_mat[:, s_idx["kit_percent_hp_or_true"]].sum())
+        dur = s_mat[:, s_idx["playstyle_durability"]]
+        rng = s_mat[:, s_idx["attack_range_norm"]]
+        style = s_mat[:, s_idx["style_spell_ratio"]]
+
+        phys_m = float(t_mat[:, t_idx["tel_phys_ratio"]].mean())
+        mag_m = float(t_mat[:, t_idx["tel_magic_ratio"]].mean())
+        true_m = float(t_mat[:, t_idx["tel_true_ratio"]].mean())
+        dmg_ent = _norm_entropy_np(np.array([phys_m, mag_m, true_m], dtype=np.float64))
+
+        mhs_sorted = np.sort(t_mat[:, t_idx["tel_mate_hs_ratio"]])[::-1]
+        mhs_max = float(mhs_sorted[0])
+        mhs_second = float(mhs_sorted[1]) if len(mhs_sorted) > 1 else 0.0
+
+        out[row_i] = [
+            float(s_mat[:, s_idx["kit_hard_cc_spells"]].sum()),
+            float(s_mat[:, s_idx["kit_hard_cc_spells"]].max()),
+            float(s_mat[:, s_idx["kit_knockup_displace"]].sum()),
+            ally_hs_cnt,
+            1.0 if ally_hs_cnt >= 2.0 else 0.0,
+            float(s_mat[:, s_idx["kit_ally_buff_save"]].sum()),
+            float(s_mat[:, s_idx["kit_self_sustain"]].sum()),
+            float(s_mat[:, s_idx["kit_invuln_untargetable"]].sum()),
+            anti_tank_cnt,
+            1.0 if anti_tank_cnt >= 1.0 else 0.0,
+            float(s_mat[:, s_idx["kit_execute_reset"]].sum()),
+            float(s_mat[:, s_idx["kit_aoe_spell_count"]].sum()),
+            float(s_mat[:, s_idx["kit_aoe_spell_count"]].max()),
+            float(s_mat[:, s_idx["kit_mobility_spells"]].sum()),
+            float(s_mat[:, s_idx["kit_mobility_spells"]].min()),
+            float(dur.sum()),
+            float(dur.max()),
+            float(dur.min()),
+            float(dur.std()),
+            float(s_mat[:, s_idx["kit_base_ehp_lvl18_norm"]].max()),
+            float(s_mat[:, s_idx["kit_base_ehp_lvl18_norm"]].mean()),
+            float(rng.mean()),
+            float(rng.max()),
+            float(rng.min()),
+            float(rng.max() - rng.min()),
+            float(s_mat[:, s_idx["kit_max_spell_range_norm"]].max()),
+            float(s_mat[:, s_idx["kit_max_spell_range_norm"]].mean()),
+            float(style.mean()),
+            float(style.std()),
+            float(s_mat[:, s_idx["playstyle_damage"]].sum()),
+            float(s_mat[:, s_idx["playstyle_cc"]].sum()),
+            float(s_mat[:, s_idx["playstyle_utility"]].sum()),
+            phys_m,
+            mag_m,
+            true_m,
+            dmg_ent,
+            float(t_mat[:, t_idx["tel_immob_per_min"]].sum()),
+            float(t_mat[:, t_idx["tel_immob_per_min"]].max()),
+            float(t_mat[:, t_idx["tel_pick_cc_per_min"]].sum()),
+            float(t_mat[:, t_idx["tel_displace_per_min"]].max()),
+            float(t_mat[:, t_idx["tel_skillshot_hit_per_min"]].sum()),
+            float(t_mat[:, t_idx["tel_dodge_agility_per_min"]].mean()),
+            float(t_mat[:, t_idx["tel_frontline_survive"]].max()),
+            float(t_mat[:, t_idx["tel_frontline_survive"]].sum()),
+            float(t_mat[:, t_idx["tel_ally_save_rate"]].max()),
+            mhs_max,
+            mhs_second,
+            float(t_mat[:, t_idx["tel_solo_kill_rate"]].max()),
+        ]
+    return out
 
 # Group the 48 fine-grained squad mechanic features into intuitive tactical axes for explanation
 TACTICAL_AXIS_GROUPS: dict[str, list[str]] = {
@@ -231,6 +443,33 @@ def train_advisor_payload(
     random_state: int = 42,
 ) -> dict[str, Any]:
     """Fit M0 + residualized M3c (mechanics + archetype interactions) and serialize to JSON-safe dict."""
+    import polars as pl
+    from sklearn.linear_model import RidgeCV
+    from sklearn.model_selection import GroupKFold
+    from sklearn.preprocessing import StandardScaler
+
+    from lol_analysis.research.benchmark import (
+        _compute_eb_champ_strength,
+        _extract_squad_champs,
+        _m0_features,
+        _m0_nested_oof_train_features,
+        compute_excess_synergy_pairs,
+    )
+    from lol_analysis.research.clustering import run_soft_clustering_study
+    from lol_analysis.research.mechanics import (
+        SQUAD_MECHANIC_FEATURE_NAMES,
+        STATIC_MECHANIC_FEATURES,
+        TELEMETRY_MECHANIC_FEATURES,
+        aggregate_champion_telemetry_lookup,
+        build_squad_mechanic_features,
+        build_static_mechanic_lookup,
+        parse_participant_challenge_telemetry,
+    )
+    from lol_analysis.research.phase2a import (
+        _archetype_pairwise_interactions,
+        compute_archetype_interaction_matrix,
+    )
+
     subteams = ds.subteams.filter(pl.col("placement") > 0)
     if subteams.is_empty():
         raise ValueError("Cannot train advisor on empty subteams.")
@@ -546,8 +785,8 @@ class ArenaSquadAdvisor:
         self.syn_coef_p = np.asarray(syn["coef_excess_place"], dtype=np.float64)
         self.syn_int_p = float(syn["intercept_excess_place"])
 
-        self.n_mech = len(SQUAD_MECHANIC_FEATURE_NAMES)
-        self.mech_idx = {name: i for i, name in enumerate(SQUAD_MECHANIC_FEATURE_NAMES)}
+        self.n_mech = len(_SQUAD_MECHANIC_FEATURE_NAMES)
+        self.mech_idx = {name: i for i, name in enumerate(_SQUAD_MECHANIC_FEATURE_NAMES)}
         self.arch_pair_excess: dict[str, dict[str, Any]] = payload.get("archetype_pair_excess", {})
         self.eb_pair_evidence: dict[str, dict[str, Any]] = payload.get("eb_pair_evidence", {})
 
@@ -574,6 +813,9 @@ class ArenaSquadAdvisor:
             payload = json.loads(model_path.read_text(encoding="utf-8"))
             if int(payload.get("schema_version", 0)) == 1 and int(payload.get("k", 0)) == k:
                 return cls(payload)
+
+        from lol_analysis.research.features import load_research_dataset
+        from lol_analysis.research.mechanics import load_static_champion_mechanics
 
         ds = load_research_dataset(settings, patch=patch, queue_id=queue_id)
         if ds.participants.is_empty():
@@ -634,15 +876,15 @@ class ArenaSquadAdvisor:
         self, squad_list: list[list[int]]
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Vectorized batch scoring returning (m0_w, m0_p, syn_w, syn_p, x_syn_std, x_mech_raw)."""
-        x0 = _m0_features(squad_list, self.eb_lookup, self.global_place, self.global_win)
+        x0 = _m0_features_np(squad_list, self.eb_lookup, self.global_place, self.global_win)
         x0_s = (x0 - self.m0_mean) / self.m0_scale
         m0_p = np.clip(x0_s @ self.m0_coef_p + self.m0_int_p, 1.0, 6.0)
         m0_w = np.clip(x0_s @ self.m0_coef_w + self.m0_int_w, 0.05, 0.95)
 
-        x_mech = build_squad_mechanic_features(
+        x_mech = _squad_mech_features_np(
             squad_list, self.static_lookup, self.static_fallback, self.tel_lookup, self.tel_fallback
         )
-        x_arch = _archetype_pairwise_interactions(squad_list, self.arch_lookup, self.arch_fallback)
+        x_arch = _arch_pairwise_np(squad_list, self.arch_lookup, self.arch_fallback)
         x_syn = np.hstack([x_mech, x_arch])
         x_syn_s = (x_syn - self.syn_mean) / self.syn_scale
 
@@ -766,8 +1008,8 @@ class ArenaSquadAdvisor:
         """Explain what tactical gaps a 2-man core has so players understand why #3 is recommended."""
         s_mat = np.vstack([self.static_lookup[c] for c in picked])
         t_mat = np.vstack([self.tel_lookup[c] for c in picked])
-        s_idx = {n: i for i, n in enumerate(STATIC_MECHANIC_FEATURES)}
-        t_idx = {n: i for i, n in enumerate(TELEMETRY_MECHANIC_FEATURES)}
+        s_idx = {n: i for i, n in enumerate(_STATIC_MECHANIC_FEATURES)}
+        t_idx = {n: i for i, n in enumerate(_TELEMETRY_MECHANIC_FEATURES)}
 
         notes: list[str] = []
         ranges = s_mat[:, s_idx["attack_range_norm"]]

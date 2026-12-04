@@ -158,4 +158,49 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Match {match_id} not found.")
         return detail
 
+    @app.get("/api/advisor/champions")
+    def advisor_champions(
+        patch: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return service.get_advisor_champions(patch=patch)
+
+    @app.get("/api/advisor/recommend")
+    def advisor_recommend(
+        picks: str = Query(..., min_length=1, description="Comma-separated 1, 2, or 3 champion IDs or names."),
+        bans: str = Query(default="", description="Optional comma-separated banned champion IDs or names."),
+        role: str = Query(default="", description="Optional archetype/class filter for candidate recommendations."),
+        sort: str = Query(default="total", pattern="^(total|synergy)$"),
+        top: int = Query(default=15, ge=1, le=40),
+        patch: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        pick_list = [p.strip() for p in picks.split(",") if p.strip()]
+        ban_list = [b.strip() for b in bans.split(",") if b.strip()]
+        try:
+            return service.get_advisor_recommendation(
+                picks=pick_list,
+                bans=ban_list,
+                role=role,
+                sort_by=sort,
+                top=top,
+                patch=patch,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/taxonomy")
+    def taxonomy_atlas(
+        patch: str | None = Query(default=None),
+        archetype: str = Query(default=""),
+        mechanic: str = Query(default=""),
+        search: str = Query(default=""),
+        sort: str = Query(default="entropy", pattern="^(entropy|win_rate|avg_placement|games)$"),
+    ) -> dict[str, Any]:
+        return service.get_taxonomy_atlas(
+            patch=patch,
+            archetype=archetype,
+            mechanic=mechanic,
+            search=search,
+            sort_by=sort,
+        )
+
     return app

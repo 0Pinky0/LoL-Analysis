@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LoL Arena Review · 斗魂竞技场复盘与英雄数据</title>
+  <title>LoL Arena Lab · 斗魂 3×6 阵容顾问、实证定位图谱与战绩复盘</title>
   <link rel="stylesheet" href="./assets/styles.css" />
 </head>
 <body>
@@ -15,19 +15,25 @@
         <div class="brand-mark">A</div>
         <div>
           <h1 id="app-title">LoL Arena Review</h1>
-          <p class="brand-sub">斗魂竞技场个人对局复盘 · 英雄表现与图鉴 · z-foundry.com</p>
+          <p class="brand-sub">斗魂 3×6 阵容补位顾问 · 173 英雄实证定位与机制图谱 · z-foundry.com</p>
         </div>
       </div>
 
       <nav class="tabs" role="tablist">
-        <button class="tab-btn active" data-tab="review" role="tab">
-          个人战绩复盘 <span>Match Review</span>
+        <button class="tab-btn active" data-tab="advisor" role="tab">
+          3人阵容顾问 <span>Squad Advisor</span>
+        </button>
+        <button class="tab-btn" data-tab="taxonomy" role="tab">
+          定位与机制图谱 <span>Atlas</span>
         </button>
         <button class="tab-btn" data-tab="meta" role="tab">
-          英雄与三人阵容 <span>Champions &amp; Comps</span>
+          英雄与阵容榜 <span>Meta</span>
+        </button>
+        <button class="tab-btn" data-tab="review" role="tab">
+          个人战绩复盘 <span>Review</span>
         </button>
         <button class="tab-btn" data-tab="codex" role="tab">
-          海克斯与装备图鉴 <span>Arena Codex</span>
+          海克斯与装备图鉴 <span>Codex</span>
         </button>
       </nav>
     </div>
@@ -38,7 +44,7 @@
     <section class="hero-strip">
       <div class="kpi-grid" id="kpi-grid">
         <div class="kpi-card">
-          <div class="kpi-label">已索引对局 · Indexed Matches</div>
+          <div class="kpi-label">已索引有效对局 · Indexed Matches</div>
           <div class="kpi-value" id="kpi-matches">—</div>
         </div>
         <div class="kpi-card">
@@ -46,7 +52,7 @@
           <div class="kpi-value" id="kpi-players">—</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">英雄图鉴 · Champions</div>
+          <div class="kpi-label">英雄实证图谱 · Champions</div>
           <div class="kpi-value" id="kpi-champions">—</div>
         </div>
         <div class="kpi-card">
@@ -58,56 +64,161 @@
         <span class="dot"></span>
         <span>
           <strong>Riot Policy Compliant:</strong>
-          本工具仅提供个人历史对局复盘、英雄/双人基础表现与海克斯/装备百科图鉴；严格遵循 Riot Games 开发者政策，不展示海克斯强化或竞技场装备胜率排行，不提供局内实时辅助。
+          本工具基于 KR/EUW1/NA1 跨服万局 3×6 斗魂样本构建细粒度机制互补顾问、实证定位图谱与个人对局复盘；严格遵循 Riot Games 开发者政策，不展示任何海克斯强化或竞技场装备胜率排行，不提供局内实时辅助。
         </span>
       </div>
     </section>
 
-    <!-- TAB 1: Personal Match Review -->
-    <section class="tab-panel active" id="tab-review">
-      <div class="panel-card search-card">
-        <div class="panel-header">
+    <!-- TAB 1: Interactive 3-Man Squad Advisor -->
+    <section class="tab-panel active" id="tab-advisor">
+      <div class="panel-card">
+        <div class="panel-header wrap">
           <div>
-            <h2>个人斗魂战绩复盘 · Personal Arena Match Review</h2>
-            <p class="muted">
-              输入 Riot ID（<code>Name#TAG</code>）查询近期斗魂竞技场（优先 3×6 队列 1750，兼容 1740 / 1700）对局记录，点击任意对局可展开完整 18 人 6 队复盘战报。
+            <h2>交互式 3 人阵容补位顾问与诊断 · 3×6 Squad Advisor</h2>
+            <p class="muted" id="advisor-subtitle">
+              基于万局实证 M3c 模型（48 维细粒度机制互补 + 8×8 实证原型交互，Match-Grouped 5-Fold CV 显著优于官方分类 p &lt; 0.0001）。选择 1 人查蓝图、2 人补第 3 人、3 人做完整阵容诊断与单换优化。
             </p>
+          </div>
+          <div class="controls">
+            <select id="adv-role-filter" aria-label="Candidate Role Filter">
+              <option value="">补位原型：不限</option>
+            </select>
+            <select id="adv-sort-select" aria-label="Sort Mode">
+              <option value="total">按预测总 Top3 胜率</option>
+              <option value="synergy">按纯机制/原型协同优先</option>
+            </select>
+            <button type="button" class="btn-secondary" id="adv-clear-btn">清空已选</button>
           </div>
         </div>
 
-        <form id="player-search-form" class="search-bar">
-          <select id="platform-select" aria-label="Platform">
-            <option value="kr">KR (韩国)</option>
-            <option value="na1">NA1 (北美)</option>
-            <option value="euw1">EUW1 (西欧)</option>
-            <option value="eun1">EUN1 (北欧/东欧)</option>
-            <option value="jp1">JP1 (日本)</option>
-            <option value="tw2">TW2 (台湾)</option>
-            <option value="sg2">SG2 (东南亚)</option>
-            <option value="oc1">OC1 (大洋洲)</option>
-            <option value="vn2">VN2 (越南)</option>
-            <option value="br1">BR1 (巴西)</option>
-          </select>
-          <input
-            id="riot-id-input"
-            type="text"
-            placeholder="输入 Riot ID，例如 PlayerName#KR1"
-            autocomplete="off"
-            required
-          />
-          <button type="submit" class="btn-primary" id="search-submit-btn">查询战绩 · Search</button>
-        </form>
+        <!-- 3-Slot Visual Squad Dock -->
+        <div class="advisor-dock">
+          <div class="slot-row" id="adv-slots"></div>
+          <div class="ban-dock">
+            <div class="ban-dock-header">
+              <span class="muted">禁用/排除池（可选）</span>
+              <button type="button" class="filter-pill" id="adv-ban-mode-btn">切换到 Ban 选模式</button>
+            </div>
+            <div class="chip-list" id="adv-bans-list">
+              <span class="muted" style="font-size:12px;">未添加排除英雄</span>
+            </div>
+          </div>
+        </div>
 
-        <div class="sample-players" id="sample-players-wrap">
-          <span class="muted">快速预览本地已收录玩家（点击即看）：</span>
-          <div class="chip-list" id="sample-players-list"></div>
+        <!-- Quick-try presets -->
+        <div class="sample-players" style="margin-top:12px;">
+          <span class="muted">一键体验典型场景：</span>
+          <div class="chip-list" id="adv-presets">
+            <button type="button" class="chip" data-preset="875,222">腕豪 + 金克丝（2补3经典核）</button>
+            <button type="button" class="chip" data-preset="157">疾风剑豪（单核找成型蓝图）</button>
+            <button type="button" class="chip" data-preset="117,37,267">璐璐 + 琴女 + 娜美（三软辅避坑诊断）</button>
+            <button type="button" class="chip" data-preset="81,145">伊泽瑞尔 + 卡莎（双AD补前排）</button>
+            <button type="button" class="chip" data-preset="4">卡牌大师（高多态核搭档）</button>
+          </div>
+        </div>
+
+        <!-- Champion Picker -->
+        <div class="picker-toolbar">
+          <input id="adv-picker-search" type="search" placeholder="搜索英雄（支持中文称号/本名/英文，如 腕豪 / 瑟提 / Sett / 亚索）..." />
+          <div class="picker-arch-pills" id="adv-picker-arch-pills"></div>
+        </div>
+        <div class="champ-picker-grid" id="adv-picker-grid"></div>
+      </div>
+
+      <div id="advisor-result" class="advisor-result">
+        <div class="panel-card">
+          <p class="muted">请在上方点击 1–3 名英雄（或点击「一键体验典型场景」），实时生成补位建议、战术维度协同归因与避坑警示。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: 173-Champion Empirical Taxonomy & Mechanism Atlas -->
+    <section class="tab-panel" id="tab-taxonomy">
+      <div class="panel-card">
+        <div class="panel-header wrap">
+          <div>
+            <h2>3×6 斗魂 8 大实证原型谱系 · Empirical Arena Archetypes</h2>
+            <p class="muted">基于 189,990 人次尺度不变队内行为特征软聚类（KR/EUW1/NA1 三服跨区余弦一致性 0.9982）。点击任意原型卡片可筛选下方英雄图谱。</p>
+          </div>
+        </div>
+        <div class="arch-grid" id="tax-archetypes-grid"></div>
+      </div>
+
+      <div class="two-col-grid">
+        <div class="panel-card">
+          <div class="panel-header">
+            <div>
+              <h2>8×8 原型两两黄金搭配与冲突 · Role Pair Synergy</h2>
+              <p class="muted">扣除单卡强度（M0）后的跨型互补增益与同型重复惩罚（双软辅/双射核）。</p>
+            </div>
+          </div>
+          <div id="tax-pair-matrix"></div>
+        </div>
+
+        <div class="panel-card">
+          <div class="panel-header">
+            <div>
+              <h2>3 人宏观原型阵容谱系 · Macro Role Triplets</h2>
+              <p class="muted">按全队 3 个主原型汇总的超额胜率最优与最差宏观结构。</p>
+            </div>
+          </div>
+          <div id="tax-triplets-box"></div>
         </div>
       </div>
 
-      <div id="player-result" class="player-result hidden"></div>
+      <div class="panel-card">
+        <div class="panel-header wrap">
+          <div>
+            <h2>173 英雄实证定位、多态熵与技能机制图谱 · Champion Atlas</h2>
+            <p class="muted">对比官方子类与 3×6 实证主/次原型、流派分裂多态熵 H 及客观拆解的技能机制标签（不含海克斯/装备胜率）。</p>
+          </div>
+          <div class="controls">
+            <select id="tax-arch-select" aria-label="Archetype Filter">
+              <option value="">全部实证原型</option>
+            </select>
+            <select id="tax-sort-select" aria-label="Taxonomy Sort">
+              <option value="entropy">按多态熵 H（流派分裂）</option>
+              <option value="win_rate">按 Top3 胜率</option>
+              <option value="avg_placement">按平均名次</option>
+              <option value="games">按样本场次</option>
+            </select>
+            <input id="tax-search" type="search" placeholder="搜索英雄名/官方子类..." />
+          </div>
+        </div>
+
+        <div class="codex-filters" id="tax-mech-filters">
+          <button class="filter-pill active" data-mech="">全部英雄</button>
+          <button class="filter-pill" data-mech="polymorphic">高多态双流派</button>
+          <button class="filter-pill" data-mech="knockup">击飞/强开</button>
+          <button class="filter-pill" data-mech="ally_hs">队友奶盾</button>
+          <button class="filter-pill" data-mech="ally_save">保命/增速</button>
+          <button class="filter-pill" data-mech="anti_tank">反坦/真伤</button>
+          <button class="filter-pill" data-mech="invuln">无敌/隐身</button>
+          <button class="filter-pill" data-mech="execute">斩杀/刷新</button>
+        </div>
+
+        <div class="codex-count muted" id="tax-count"></div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>英雄 · Champion</th>
+                <th>官方子类</th>
+                <th>3×6 实证主原型 / 次原型</th>
+                <th class="num">多态熵 H</th>
+                <th class="num">场次</th>
+                <th class="num">均名次</th>
+                <th class="num">Top3 胜率</th>
+                <th>细粒度技能机制标签</th>
+              </tr>
+            </thead>
+            <tbody id="tax-tbody"></tbody>
+          </table>
+        </div>
+      </div>
     </section>
 
-    <!-- TAB 2: Champion, Duo Synergy & 3-Man Comp Meta -->
+    <!-- TAB 3: Champion, Duo Synergy & 3-Man Comp Meta -->
     <section class="tab-panel" id="tab-meta">
       <div class="panel-card">
         <div class="panel-header wrap">
@@ -137,6 +248,7 @@
               <tr>
                 <th>#</th>
                 <th>英雄 · Champion</th>
+                <th>实证定位</th>
                 <th class="num">场次</th>
                 <th class="num">平均名次</th>
                 <th class="num" id="th-win-rate">胜率 (前三)</th>
@@ -211,7 +323,51 @@
       </div>
     </section>
 
-    <!-- TAB 3: Arena Codex (Pure Encyclopedia — No Winrates!) -->
+    <!-- TAB 4: Personal Match Review -->
+    <section class="tab-panel" id="tab-review">
+      <div class="panel-card search-card">
+        <div class="panel-header">
+          <div>
+            <h2>个人斗魂战绩复盘 · Personal Arena Match Review</h2>
+            <p class="muted">
+              输入 Riot ID（<code>Name#TAG</code>）查询近期斗魂竞技场（优先 3×6 队列 1750，兼容 1740 / 1700）对局记录，点击任意对局可展开完整 18 人 6 队复盘战报。
+            </p>
+          </div>
+        </div>
+
+        <form id="player-search-form" class="search-bar">
+          <select id="platform-select" aria-label="Platform">
+            <option value="kr">KR (韩国)</option>
+            <option value="na1">NA1 (北美)</option>
+            <option value="euw1">EUW1 (西欧)</option>
+            <option value="eun1">EUN1 (北欧/东欧)</option>
+            <option value="jp1">JP1 (日本)</option>
+            <option value="tw2">TW2 (台湾)</option>
+            <option value="sg2">SG2 (东南亚)</option>
+            <option value="oc1">OC1 (大洋洲)</option>
+            <option value="vn2">VN2 (越南)</option>
+            <option value="br1">BR1 (巴西)</option>
+          </select>
+          <input
+            id="riot-id-input"
+            type="text"
+            placeholder="输入 Riot ID，例如 PlayerName#KR1"
+            autocomplete="off"
+            required
+          />
+          <button type="submit" class="btn-primary" id="search-submit-btn">查询战绩 · Search</button>
+        </form>
+
+        <div class="sample-players" id="sample-players-wrap">
+          <span class="muted">快速预览本地已收录玩家（点击即看）：</span>
+          <div class="chip-list" id="sample-players-list"></div>
+        </div>
+      </div>
+
+      <div id="player-result" class="player-result hidden"></div>
+    </section>
+
+    <!-- TAB 5: Arena Codex (Pure Encyclopedia — No Winrates!) -->
     <section class="tab-panel" id="tab-codex">
       <div class="panel-card">
         <div class="panel-header wrap">

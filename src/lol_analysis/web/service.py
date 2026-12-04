@@ -153,6 +153,7 @@ class ArenaWebService:
         self._conn.execute("SET memory_limit='128MB';")
         self._conn.execute("SET threads=1;")
         self._views: set[str] = set()
+        self._advisors: dict[str, Any] = {}
         self._player_cache = _TTLCache(ttl_seconds=settings.web.player_cache_ttl_seconds)
         self._live_match_cache = _TTLCache(
             ttl_seconds=max(settings.web.player_cache_ttl_seconds, 1800),
@@ -559,11 +560,33 @@ class ArenaWebService:
         )
 
         q = search.strip().lower()
+        # Optionally enrich with realized 3x6 archetype & polymorphism entropy if Gold research exists
+        adv_lookup: dict[int, dict[str, Any]] = {}
+        adv = self._get_advisor(selected_patch or "16.23")
+        if adv is not None:
+            adv_lookup = adv.champions
+
         items: list[dict[str, Any]] = []
         for r in rows:
-            if q and q not in str(r["name_zh"]).lower() and q not in str(r["name_en"]).lower():
+            cid = int(r["champion_id"])
+            cinfo = adv_lookup.get(cid, {})
+            title_zh = str(cinfo.get("title_zh") or "")
+            if (
+                q
+                and q not in str(r["name_zh"]).lower()
+                and q not in str(r["name_en"]).lower()
+                and q not in title_zh.lower()
+            ):
                 continue
             r["icon_url"] = build_champion_icon_url(dd_ver, str(r["champion_key"]))
+            r["title_zh"] = title_zh
+            r["top1_archetype"] = str(cinfo.get("top1_archetype") or "")
+            r["official_subclass"] = str(cinfo.get("official_subclass") or "")
+            r["polymorphism_entropy"] = (
+                round(float(cinfo["polymorphism_entropy"]), 3)
+                if "polymorphism_entropy" in cinfo
+                else None
+            )
             items.append(r)
 
         return {
@@ -1392,3 +1415,414 @@ class ArenaWebService:
             else []
         )
         return self._build_match_detail_from_parsed(m_rows[0], b_rows, p_rows)
+
+    # --- Phase 2B Compliant Research Endpoints (3-Man Squad Advisor & 173-Champ Taxonomy Atlas) ---
+    # Strictly Riot-compliant: ZERO augment winrates, ZERO Arena-item winrates, ZERO Stat Anvil winrates.
+
+    def _resolve_research_patch(self, preferred_patch: str | None) -> str:
+        research_root = self.settings.gold_dir_path / "research"
+        if preferred_patch and (research_root / f"patch={preferred_patch}").exists():
+            return preferred_patch
+        if research_root.exists():
+            dirs = sorted(
+                (p.name.split("patch=", 1)[1] for p in research_root.glob("patch=*") if p.is_dir()),
+                reverse=True,
+            )
+            if dirs:
+                return dirs[0]
+        return preferred_patch or "16.23"
+
+    def _get_advisor(self, patch: str | None = None) -> Any | None:
+        resolved = self._resolve_research_patch(patch)
+        with self._lock:
+            if resolved in self._advisors:
+                return self._advisors[resolved]
+        model_path = self.settings.gold_dir_path / "research" / f"patch={resolved}" / "advisor_model.json"
+        if not model_path.exists():
+            return None
+        try:
+            from lol_analysis.research.advisor import ArenaSquadAdvisor
+
+            payload = json.loads(model_path.read_text(encoding="utf-8"))
+            adv = ArenaSquadAdvisor(payload)
+            with self._lock:
+                self._advisors[resolved] = adv
+            return adv
+        except Exception as exc:
+            logger.warning("Failed loading advisor_model.json for patch %s: %s", resolved, exc)
+            return None
+
+    def _read_research_parquet(self, patch: str, filename: str) -> list[dict[str, Any]]:
+        path = self.settings.gold_dir_path / "research" / f"patch={patch}" / filename
+        if not path.exists():
+            return []
+        return self._query_dicts(f"SELECT * FROM read_parquet('{path.as_posix()}')")
+
+    def get_advisor_champions(self, *, patch: str | None = None) -> dict[str, Any]:
+        """Return lightweight champion catalog & archetype metadata for the interactive Squad Advisor."""
+        resolved = self._resolve_research_patch(patch)
+        adv = self._get_advisor(resolved)
+        if adv is None:
+            return {"available": False, "patch": resolved, "champions": [], "archetypes": []}
+
+        dd_ver = _read_ddragon_version_for_patch(self.settings, resolved)
+        champs: list[dict[str, Any]] = []
+        for cid in adv.all_champ_ids:
+            c = adv.champions[cid]
+            champs.append(
+                {
+                    "champion_id": cid,
+                    "champion_key": c.get("champion_key", ""),
+                    "name_zh": c.get("name_zh", ""),
+                    "title_zh": c.get("title_zh", ""),
+                    "name_en": c.get("name_en", ""),
+                    "icon_url": build_champion_icon_url(dd_ver, str(c.get("champion_key", ""))),
+                    "official_class": c.get("official_class", ""),
+                    "official_subclass": c.get("official_subclass", ""),
+                    "top1_archetype_id": int(c.get("top1_archetype_id", 0)),
+                    "top1_archetype": c.get("top1_archetype", ""),
+                    "top2_archetype": c.get("top2_archetype", ""),
+                    "polymorphism_entropy": float(c.get("polymorphism_entropy", 0.0)),
+                    "games": int(c.get("games", 0)),
+                    "eb_win_rate": float(c.get("eb_win_rate", 0.5)),
+                    "eb_placement": float(c.get("eb_placement", 3.5)),
+                    "raw_win_rate": float(c.get("raw_win_rate", 0.5)),
+                    "raw_avg_placement": float(c.get("raw_avg_placement", 3.5)),
+                }
+            )
+        champs.sort(key=lambda x: (-x["games"], x["name_zh"]))
+        return {
+            "available": True,
+            "patch": adv.patch,
+            "queue_id": adv.queue_id,
+            "n_matches": adv.n_matches,
+            "n_squads": adv.n_squads,
+            "k": adv.k,
+            "archetypes": adv.payload.get("archetypes", []),
+            "champions": champs,
+        }
+
+    def get_advisor_recommendation(
+        self,
+        *,
+        picks: list[str],
+        bans: list[str] | None = None,
+        role: str = "",
+        sort_by: str = "total",
+        top: int = 15,
+        patch: str | None = None,
+    ) -> dict[str, Any]:
+        """Run compliant 1-pick, 2-pick, or 3-pick squad advice backed by M3c model."""
+        resolved = self._resolve_research_patch(patch)
+        adv = self._get_advisor(resolved)
+        if adv is None:
+            raise ValueError(f"当前版本 {resolved} 尚未生成阵容顾问模型（advisor_model.json）。")
+
+        clean_picks = [p.strip() for p in picks if p and p.strip()]
+        if len(clean_picks) not in (1, 2, 3):
+            raise ValueError("请提供 1、2 或 3 名已选英雄进行推荐或诊断。")
+
+        picked_ids = [adv.resolve_champion(p) for p in clean_picks]
+        if len(set(picked_ids)) != len(picked_ids):
+            raise ValueError("已选英雄中存在重复，请选择互不相同的英雄。")
+
+        banned_ids = [adv.resolve_champion(b) for b in (bans or []) if b and b.strip()]
+        dd_ver = _read_ddragon_version_for_patch(self.settings, adv.patch)
+
+        def _champ_card(cid: int) -> dict[str, Any]:
+            c = adv.champions[cid]
+            return {
+                "champion_id": cid,
+                "name_zh": c["name_zh"],
+                "title_zh": c.get("title_zh", ""),
+                "name_en": c.get("name_en", ""),
+                "icon_url": build_champion_icon_url(dd_ver, str(c.get("champion_key", ""))),
+                "top1_archetype": c["top1_archetype"],
+                "top2_archetype": c.get("top2_archetype", ""),
+                "official_subclass": c.get("official_subclass", ""),
+                "polymorphism_entropy": float(c.get("polymorphism_entropy", 0.0)),
+                "eb_win_rate": float(c.get("eb_win_rate", 0.5)),
+            }
+
+        meta = {
+            "patch": adv.patch,
+            "queue_id": adv.queue_id,
+            "n_matches": adv.n_matches,
+            "n_squads": adv.n_squads,
+            "picked": [_champ_card(cid) for cid in picked_ids],
+            "banned": [_champ_card(cid) for cid in banned_ids],
+        }
+
+        if len(picked_ids) == 1:
+            sp = adv.recommend_from_one(
+                picked_ids[0],
+                exclude=banned_ids,
+                role_filter=role.strip() or None,
+                top_n=max(1, min(top, 30)),
+                n_blueprints=6,
+            )
+            partners = [
+                {
+                    **pr,
+                    "icon_url": build_champion_icon_url(
+                        dd_ver, str(adv.champions[int(pr["champion_id"])].get("champion_key", ""))
+                    ),
+                }
+                for pr in sp.best_partners
+            ]
+            blueprints = [
+                {
+                    "grade": bp.grade,
+                    "predicted_win_rate": bp.predicted_win_rate,
+                    "excess_synergy_win": bp.excess_synergy_win,
+                    "predicted_placement": bp.predicted_placement,
+                    "summary_reasons": bp.summary_reasons,
+                    "members": [_champ_card(cid) for cid in bp.champion_ids],
+                }
+                for bp in sp.blueprints
+            ]
+            return {
+                **meta,
+                "mode": "single",
+                "anchor": _champ_card(sp.picked_id),
+                "best_partners": partners,
+                "blueprints": blueprints,
+            }
+
+        if len(picked_ids) == 2:
+            res = adv.recommend_third(
+                picked_ids,
+                exclude=banned_ids,
+                role_filter=role.strip() or None,
+                sort_by="synergy" if sort_by == "synergy" else "total",
+                top_n=max(1, min(top, 40)),
+                bottom_n=6,
+            )
+
+            def _rec_dict(r: Any) -> dict[str, Any]:
+                return {
+                    "champion_id": r.champion_id,
+                    "name_zh": r.name_zh,
+                    "title_zh": r.title_zh,
+                    "name_en": r.name_en,
+                    "icon_url": build_champion_icon_url(
+                        dd_ver, str(adv.champions[r.champion_id].get("champion_key", ""))
+                    ),
+                    "top1_archetype": r.top1_archetype,
+                    "official_subclass": r.official_subclass,
+                    "solo_win_rate": r.solo_win_rate,
+                    "predicted_win_rate": r.predicted_win_rate,
+                    "excess_synergy_win": r.excess_synergy_win,
+                    "predicted_placement": r.predicted_placement,
+                    "excess_synergy_placement": r.excess_synergy_placement,
+                    "grade": r.grade,
+                    "reasons": r.reasons,
+                    "warnings": r.warnings,
+                    "pair_evidence": r.pair_evidence,
+                }
+
+            return {
+                **meta,
+                "mode": "two_pick",
+                "sort_by": res.sort_by,
+                "core_diagnosis": res.core_diagnosis,
+                "recommendations": [_rec_dict(r) for r in res.recommendations],
+                "avoid_candidates": [_rec_dict(a) for a in res.avoid_candidates],
+            }
+
+        # 3-pick full squad evaluation & swap suggestions
+        ev = adv.evaluate_squad(picked_ids)
+        swaps = adv.suggest_swaps(picked_ids, exclude=banned_ids, top_n=6)
+        axis_list = [
+            {"axis": ax, "delta_win": val}
+            for ax, val in sorted(ev.axis_contributions_win.items(), key=lambda kv: kv[1], reverse=True)
+        ]
+        swap_list = [
+            {
+                "replace_out": _champ_card(sw.replace_out_id),
+                "replace_in": _champ_card(sw.replace_in_id),
+                "new_predicted_win_rate": sw.new_predicted_win_rate,
+                "delta_win_rate": sw.delta_win_rate,
+                "new_excess_synergy_win": sw.new_excess_synergy_win,
+                "delta_excess_synergy_win": sw.delta_excess_synergy_win,
+                "reasons": sw.reasons,
+            }
+            for sw in swaps
+        ]
+        return {
+            **meta,
+            "mode": "three_pick",
+            "evaluation": {
+                "grade": ev.grade,
+                "m0_expected_win_rate": ev.m0_expected_win_rate,
+                "predicted_win_rate": ev.predicted_win_rate,
+                "excess_synergy_win": ev.excess_synergy_win,
+                "m0_expected_placement": ev.m0_expected_placement,
+                "predicted_placement": ev.predicted_placement,
+                "excess_synergy_placement": ev.excess_synergy_placement,
+                "mechanic_synergy_win": ev.mechanic_synergy_win,
+                "archetype_synergy_win": ev.archetype_synergy_win,
+                "axes": axis_list,
+                "strengths": ev.strengths,
+                "warnings": ev.warnings,
+                "pair_evidence": ev.pair_evidence,
+            },
+            "swaps": swap_list,
+        }
+
+    def get_taxonomy_atlas(
+        self,
+        *,
+        patch: str | None = None,
+        archetype: str = "",
+        mechanic: str = "",
+        search: str = "",
+        sort_by: str = "entropy",
+    ) -> dict[str, Any]:
+        """Return Riot-compliant 173-champion Empirical Archetype, Polymorphism & Kit Mechanic Atlas.
+
+        Strictly excludes Stat Anvil rates, role-bending augment rates, and item build winrates.
+        """
+        resolved = self._resolve_research_patch(patch)
+        dd_ver = _read_ddragon_version_for_patch(self.settings, resolved)
+
+        archetypes = self._read_research_parquet(resolved, "archetype_summary.parquet")
+        profiles = self._read_research_parquet(resolved, "champion_profiles.parquet")
+        mechanics = self._read_research_parquet(resolved, "champion_mechanics.parquet")
+        subbuilds = self._read_research_parquet(resolved, "champion_subbuilds.parquet")
+        interactions = self._read_research_parquet(resolved, "archetype_interactions.parquet")
+        triplets = self._read_research_parquet(resolved, "archetype_triplets.parquet")
+
+        if not profiles and not archetypes:
+            return {"available": False, "patch": resolved, "archetypes": [], "champions": []}
+
+        # Key & title lookup from dim_champions / advisor
+        adv = self._get_advisor(resolved)
+        key_map: dict[int, tuple[str, str, str]] = {}
+        if adv is not None:
+            for cid, c in adv.champions.items():
+                key_map[cid] = (
+                    str(c.get("champion_key", "")),
+                    str(c.get("title_zh", "")),
+                    str(c.get("name_en", "")),
+                )
+        elif "dim_champions" in self._views:
+            for r in self._query_dicts(
+                "SELECT champion_id, champion_key, name_en FROM dim_champions WHERE patch = ?",
+                [resolved],
+            ):
+                key_map[int(r["champion_id"])] = (str(r["champion_key"]), "", str(r["name_en"]))
+
+        mech_by_id = {int(m["champion_id"]): m for m in mechanics}
+        # Only expose behavioral archetype split shares (strip item_profile to keep zero item stats)
+        subs_by_id: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for s in subbuilds:
+            subs_by_id[int(s["champion_id"])].append(
+                {
+                    "rank": int(s["subbuild_rank"]),
+                    "archetype_name": str(s["archetype_name"]),
+                    "soft_share": float(s["soft_share"]),
+                    "hard_games": int(s["hard_games"]),
+                }
+            )
+
+        mech_badge_defs = [
+            ("kit_knockup_displace", "knockup", "击飞/强开"),
+            ("kit_ally_heal_shield", "ally_hs", "队友奶盾"),
+            ("kit_ally_buff_save", "ally_save", "保命/增速"),
+            ("kit_self_sustain", "self_sustain", "自我续航"),
+            ("kit_invuln_untargetable", "invuln", "无敌/隐身"),
+            ("kit_percent_hp_or_true", "anti_tank", "反坦/真伤"),
+            ("kit_execute_reset", "execute", "斩杀/刷新"),
+        ]
+
+        q = search.strip().lower()
+        arch_f = archetype.strip().lower()
+        mech_f = mechanic.strip().lower()
+
+        champions_out: list[dict[str, Any]] = []
+        for p in profiles:
+            cid = int(p["champion_id"])
+            ckey, title_zh, name_en = key_map.get(cid, ("", "", ""))
+            m = mech_by_id.get(cid, {})
+
+            badges: list[str] = []
+            badge_keys: set[str] = set()
+            for col, bkey, blabel in mech_badge_defs:
+                if float(m.get(col, 0.0) or 0.0) > 0.5:
+                    badges.append(blabel)
+                    badge_keys.add(bkey)
+
+            is_poly = bool(p.get("is_polymorphic", False))
+            if is_poly:
+                badge_keys.add("polymorphic")
+
+            if arch_f and arch_f not in str(p.get("top1_archetype", "")).lower():
+                continue
+            if mech_f and mech_f not in badge_keys:
+                continue
+            if (
+                q
+                and q not in str(p.get("name_zh", "")).lower()
+                and q not in title_zh.lower()
+                and q not in name_en.lower()
+                and q not in str(p.get("official_subclass", "")).lower()
+            ):
+                continue
+
+            champions_out.append(
+                {
+                    "champion_id": cid,
+                    "name_zh": str(p.get("name_zh", "")),
+                    "title_zh": title_zh,
+                    "name_en": name_en,
+                    "icon_url": build_champion_icon_url(dd_ver, ckey),
+                    "official_class": str(p.get("official_class", "")),
+                    "official_subclass": str(p.get("official_subclass", "")),
+                    "attack_type": str(m.get("attack_type", "")),
+                    "damage_type": str(m.get("damage_type", "")),
+                    "games": int(p.get("games", 0)),
+                    "avg_placement": float(p.get("avg_placement", 3.5)),
+                    "win_rate": float(p.get("win_rate", 0.5)),
+                    "top1_archetype": str(p.get("top1_archetype", "")),
+                    "top1_prob": float(p.get("top1_prob", 0.0)),
+                    "top2_archetype": str(p.get("top2_archetype", "")),
+                    "top2_prob": float(p.get("top2_prob", 0.0)),
+                    "polymorphism_entropy": float(p.get("polymorphism_entropy", 0.0)),
+                    "is_polymorphic": is_poly,
+                    "cross_region_cosine": (
+                        float(p["cross_region_cosine"])
+                        if p.get("cross_region_cosine") is not None
+                        else None
+                    ),
+                    "hard_cc_spells": int(round(float(m.get("kit_hard_cc_spells", 0) or 0))),
+                    "aoe_spells": int(round(float(m.get("kit_aoe_spell_count", 0) or 0))),
+                    "mobility_spells": int(round(float(m.get("kit_mobility_spells", 0) or 0))),
+                    "style_spell_ratio": round(float(m.get("style_spell_ratio", 0.5) or 0.5), 2),
+                    "mechanic_badges": badges,
+                    "subbuilds": sorted(subs_by_id.get(cid, []), key=lambda x: x["rank"]),
+                }
+            )
+
+        if sort_by == "win_rate":
+            champions_out.sort(key=lambda x: (-x["win_rate"], -x["games"]))
+        elif sort_by == "avg_placement":
+            champions_out.sort(key=lambda x: (x["avg_placement"], -x["games"]))
+        elif sort_by == "games":
+            champions_out.sort(key=lambda x: (-x["games"], x["avg_placement"]))
+        else:
+            champions_out.sort(key=lambda x: (-x["polymorphism_entropy"], -x["games"]))
+
+        inter_sorted = sorted(interactions, key=lambda r: float(r.get("eb_excess_win", 0.0)), reverse=True)
+        trip_sorted = sorted(triplets, key=lambda r: float(r.get("eb_excess_win", 0.0)), reverse=True)
+
+        return {
+            "available": True,
+            "patch": resolved,
+            "archetypes": archetypes,
+            "top_archetype_pairs": inter_sorted[:8],
+            "worst_archetype_pairs": list(reversed(inter_sorted[-6:])) if len(inter_sorted) >= 6 else [],
+            "top_triplets": trip_sorted[:8],
+            "worst_triplets": list(reversed(trip_sorted[-6:])) if len(trip_sorted) >= 6 else [],
+            "champions": champions_out,
+        }
