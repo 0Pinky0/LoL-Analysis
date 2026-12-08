@@ -97,3 +97,76 @@ def test_merge_augments_combines_cherry_and_arena() -> None:
     assert "引导你的内在之舞" in by_id[93]["desc_zh"]
     assert by_id[1205]["in_arena_core"] is False
     assert by_id[1205]["rarity_zh"] == "棱彩"
+
+
+def test_tooltip_parser_resolves_formulas_scaling_and_items() -> None:
+    from lol_analysis.static_data.tooltip_parser import (
+        render_augment_tooltip,
+        render_item_tooltip,
+    )
+
+    # 1. Augment with GameCalculation (ByCharLevel + Bonus AD + AP) & tracker lines (@f1@/@f2@)
+    plain_en, rich_en = render_augment_tooltip(
+        desc="Deals damage.",
+        tooltip=(
+            "Deals <physicalDamage>@TotalDamage@</physicalDamage> and applies {{ Item_Keyword_OnHit }}."
+            "<br><br>Damage this round: @f1@<br>Total: @f2@"
+        ),
+        data_values={"BaseDamage": [-25.0, 75.0, 175.0], "ADRatio": [0.5, 0.5]},
+        calculations={
+            "TotalDamage": {
+                "__type": "GameCalculation",
+                "mFormulaParts": [
+                    {"__type": "NamedDataValueCalculationPart", "mDataValue": "BaseDamage"},
+                    {"__type": "StatByNamedDataValueCalculationPart", "mDataValue": "ADRatio", "mStat": 2, "mStatFormula": 2},
+                    {"__type": "StatByCoefficientCalculationPart", "mCoefficient": 0.8},
+                ],
+            }
+        },
+        lang="en",
+    )
+    assert "@f1@" not in plain_en and "@" not in plain_en and "{{" not in plain_en
+    assert "75" in plain_en and "50% Bonus AD" in plain_en and "80% AP" in plain_en
+    assert 'class="tt-scaleAD"' in rich_en and 'class="tt-scaleAP"' in rich_en and 'class="tt-OnHit"' in rich_en
+
+    # 2. Cross-spell prefix & keybind tokens + XSS escape safety
+    plain_kb, rich_kb = render_augment_tooltip(
+        desc="Your @spell1KeyBind@ gains <speed>@spell.Augment_ShadowRunner:MSAmount@ Move Speed</speed> <script>alert(1)</script>.",
+        tooltip="",
+        data_values={"MSAmount": [300.0, 300.0]},
+        calculations={},
+        lang="en",
+    )
+    assert "Your Q gains 300 Move Speed" in plain_kb
+    assert "<script>" not in rich_kb
+
+    # 3. Item bin formula resolution (replaces broken v1 '0 magic damage')
+    bin_item = {
+        "mDataValues": [
+            {"mName": "BaseCooldown", "mValue": 16.0},
+            {"mName": "APRatio", "mValue": 0.5},
+        ],
+        "mItemCalculations": {
+            "CalculatedDamage": {
+                "__type": "GameCalculation",
+                "mFormulaParts": [
+                    {"__type": "ByCharLevelInterpolationCalculationPart", "mStartValue": 135.0, "mEndValue": 230.0},
+                    {"__type": "StatByNamedDataValueCalculationPart", "mDataValue": "APRatio", "mStat": 0},
+                ],
+            }
+        },
+        "mItemDataClient": {"mTooltipData": {"mLocKeys": {"keyTooltip": "Item_447119_Tooltip"}}},
+    }
+    st_en = {
+        "item_447119_tooltip": "<passive>Call Lightning</passive><br>Every @BaseCooldown@s deal <magicDamage>@CalculatedDamage@ magic damage</magicDamage>."
+    }
+    p_item, r_item = render_item_tooltip(
+        item_id=447119,
+        raw_v1_desc="<mainText><stats><attention>500</attention> Health</stats><br><br>0 magic damage</mainText>",
+        bin_item=bin_item,
+        stringtable=st_en,
+        lang="en",
+    )
+    assert "500 Health" in p_item
+    assert "135–230" in p_item and "50% AP" in p_item and "0 magic damage" not in p_item
+    assert 'class="tt-stats"' in r_item and 'class="tt-magicDamage"' in r_item

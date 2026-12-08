@@ -1,440 +1,472 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LoL Arena Lab · 斗魂 3×6 阵容顾问、实证定位图谱与战绩复盘</title>
+  <title>LoL Arena 3×6 Analytics · Squad Advisor &amp; Mechanics Atlas</title>
   <link rel="stylesheet" href="./assets/styles.css" />
 </head>
 <body>
-  <div class="bg-glow"></div>
-
-  <header class="topbar">
-    <div class="container topbar-inner">
-      <div class="brand">
-        <div class="brand-mark">A</div>
+  <header class="top-bar">
+    <div class="container top-bar-inner">
+      <div class="brand" id="brand-home" data-i18n-title="brand_home_title" title="Home">
+        <div class="brand-crest">⚔</div>
         <div>
-          <h1 id="app-title">LoL Arena Review</h1>
-          <p class="brand-sub">斗魂 3×6 阵容补位顾问 · 173 英雄实证定位与机制图谱 · z-foundry.com</p>
+          <div class="brand-title" data-i18n="brand_title">LoL Arena 3×6 Analytics</div>
+          <div class="brand-sub" data-i18n="brand_sub">3×6 Empirical Analytics · Patch 16.23 · 10,555+ Matches</div>
         </div>
       </div>
 
-      <nav class="tabs" role="tablist">
-        <button class="tab-btn active" data-tab="advisor" role="tab">
-          3人阵容顾问 <span>Squad Advisor</span>
-        </button>
-        <button class="tab-btn" data-tab="taxonomy" role="tab">
-          定位与机制图谱 <span>Atlas</span>
-        </button>
-        <button class="tab-btn" data-tab="meta" role="tab">
-          英雄与阵容榜 <span>Meta</span>
-        </button>
-        <button class="tab-btn" data-tab="review" role="tab">
-          个人战绩复盘 <span>Review</span>
-        </button>
-        <button class="tab-btn" data-tab="codex" role="tab">
-          海克斯与装备图鉴 <span>Codex</span>
-        </button>
-      </nav>
+      <div class="top-bar-right">
+        <div class="kpi-strip">
+          <div class="kpi-pill"><span data-i18n="kpi_matches">Indexed Matches</span><strong id="kpi-matches">—</strong></div>
+          <div class="kpi-pill"><span data-i18n="kpi_players">Unique Players</span><strong id="kpi-players">—</strong></div>
+          <div class="kpi-pill"><span data-i18n="kpi_champions">Champions</span><strong id="kpi-champions">—</strong></div>
+          <div class="kpi-pill"><span data-i18n="kpi_codex">Augments / Items</span><strong id="kpi-codex">—</strong></div>
+        </div>
+
+        <div class="lang-switcher" id="lang-switcher" role="group" data-i18n-aria="lang_switcher_aria" aria-label="Language">
+          <button type="button" class="lang-btn active" data-lang="en">EN</button>
+          <button type="button" class="lang-btn" data-lang="zh">中文</button>
+          <button type="button" class="lang-btn" data-lang="ko">한국어</button>
+        </div>
+      </div>
     </div>
   </header>
 
+  <nav class="main-nav">
+    <div class="container nav-inner">
+      <button type="button" class="tab-btn active" data-tab="advisor" data-i18n="tab_advisor">3-Man Squad Advisor</button>
+      <button type="button" class="tab-btn" data-tab="taxonomy" data-i18n="tab_taxonomy">Taxonomy &amp; Mechanics</button>
+      <button type="button" class="tab-btn" data-tab="meta" data-i18n="tab_meta">Champions &amp; Comps</button>
+      <button type="button" class="tab-btn" data-tab="review" data-i18n="tab_review">Match Review</button>
+      <button type="button" class="tab-btn" data-tab="codex" data-i18n="tab_codex">Arena Codex</button>
+      <button type="button" class="tab-btn anvil-tab hidden" id="tab-btn-anvil" data-tab="anvil" data-i18n="tab_anvil">Stat Anvil Lab (Local)</button>
+    </div>
+  </nav>
+
   <main class="container main-content">
-    <!-- Compliance & KPI Strip -->
-    <section class="hero-strip">
-      <div class="kpi-grid" id="kpi-grid">
-        <div class="kpi-card">
-          <div class="kpi-label">已索引有效对局 · Indexed Matches</div>
-          <div class="kpi-value" id="kpi-matches">—</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">收录玩家 · Unique Players</div>
-          <div class="kpi-value" id="kpi-players">—</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">英雄实证图谱 · Champions</div>
-          <div class="kpi-value" id="kpi-champions">—</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">海克斯 / 竞技场装备 · Codex</div>
-          <div class="kpi-value" id="kpi-codex">—</div>
-        </div>
-      </div>
-      <div class="policy-pill">
-        <span class="dot"></span>
-        <span>
-          <strong>Riot Policy Compliant:</strong>
-          本工具基于 KR/EUW1/NA1 跨服万局 3×6 斗魂样本构建细粒度机制互补顾问、实证定位图谱与个人对局复盘；严格遵循 Riot Games 开发者政策，不展示任何海克斯强化或竞技场装备胜率排行，不提供局内实时辅助。
-        </span>
-      </div>
-    </section>
+    <!-- DEDICATED CHAMPION DETAIL VIEW (Hash-routed: #champion/<id>) -->
+    <section id="champion-detail-view" class="hidden"></section>
 
-    <!-- TAB 1: Interactive 3-Man Squad Advisor -->
-    <section class="tab-panel active" id="tab-advisor">
-      <div class="panel-card">
-        <div class="panel-header wrap">
-          <div>
-            <h2>交互式 3 人阵容补位顾问与诊断 · 3×6 Squad Advisor</h2>
-            <p class="muted" id="advisor-subtitle">
-              基于万局实证 M3c 模型（48 维细粒度机制互补 + 8×8 实证原型交互，Match-Grouped 5-Fold CV 显著优于官方分类 p &lt; 0.0001）。选择 1 人查蓝图、2 人补第 3 人、3 人做完整阵容诊断与单换优化。
-            </p>
-          </div>
-          <div class="controls">
-            <select id="adv-role-filter" aria-label="Candidate Role Filter">
-              <option value="">补位原型：不限</option>
-            </select>
-            <select id="adv-sort-select" aria-label="Sort Mode">
-              <option value="total">按预测总 Top3 胜率</option>
-              <option value="synergy">按纯机制/原型协同优先</option>
-            </select>
-            <button type="button" class="btn-secondary" id="adv-clear-btn">清空已选</button>
-          </div>
-        </div>
-
-        <!-- 3-Slot Visual Squad Dock -->
-        <div class="advisor-dock">
-          <div class="slot-row" id="adv-slots"></div>
-          <div class="ban-dock">
-            <div class="ban-dock-header">
-              <span class="muted">禁用/排除池（可选）</span>
-              <button type="button" class="filter-pill" id="adv-ban-mode-btn">切换到 Ban 选模式</button>
-            </div>
-            <div class="chip-list" id="adv-bans-list">
-              <span class="muted" style="font-size:12px;">未添加排除英雄</span>
-            </div>
-          </div>
-        </div>
-
-        <!-- Quick-try presets -->
-        <div class="sample-players" style="margin-top:12px;">
-          <span class="muted">一键体验典型场景：</span>
-          <div class="chip-list" id="adv-presets">
-            <button type="button" class="chip" data-preset="875,222">腕豪 + 金克丝（2补3经典核）</button>
-            <button type="button" class="chip" data-preset="157">疾风剑豪（单核找成型蓝图）</button>
-            <button type="button" class="chip" data-preset="117,37,267">璐璐 + 琴女 + 娜美（三软辅避坑诊断）</button>
-            <button type="button" class="chip" data-preset="81,145">伊泽瑞尔 + 卡莎（双AD补前排）</button>
-            <button type="button" class="chip" data-preset="4">卡牌大师（高多态核搭档）</button>
-          </div>
-        </div>
-
-        <!-- Champion Picker -->
-        <div class="picker-toolbar">
-          <input id="adv-picker-search" type="search" placeholder="搜索英雄（支持中文称号/本名/英文，如 腕豪 / 瑟提 / Sett / 亚索）..." />
-          <div class="picker-arch-pills" id="adv-picker-arch-pills"></div>
-        </div>
-        <div class="champ-picker-grid" id="adv-picker-grid"></div>
-      </div>
-
-      <div id="advisor-result" class="advisor-result">
-        <div class="panel-card">
-          <p class="muted">请在上方点击 1–3 名英雄（或点击「一键体验典型场景」），实时生成补位建议、战术维度协同归因与避坑警示。</p>
-        </div>
-      </div>
-    </section>
-
-    <!-- TAB 2: 173-Champion Empirical Taxonomy & Mechanism Atlas -->
-    <section class="tab-panel" id="tab-taxonomy">
-      <div class="panel-card">
-        <div class="panel-header wrap">
-          <div>
-            <h2>3×6 斗魂 8 大实证原型谱系 · Empirical Arena Archetypes</h2>
-            <p class="muted">基于 189,990 人次尺度不变队内行为特征软聚类（KR/EUW1/NA1 三服跨区余弦一致性 0.9982）。点击任意原型卡片可筛选下方英雄图谱。</p>
-          </div>
-        </div>
-        <div class="arch-grid" id="tax-archetypes-grid"></div>
-      </div>
-
-      <div class="two-col-grid">
+    <!-- MAIN TAB CONTAINER -->
+    <div id="main-tabs-container">
+      <!-- TAB 1: Interactive 3-Man Squad Advisor -->
+      <section id="tab-advisor" class="tab-panel active">
         <div class="panel-card">
           <div class="panel-header">
             <div>
-              <h2>8×8 原型两两黄金搭配与冲突 · Role Pair Synergy</h2>
-              <p class="muted">扣除单卡强度（M0）后的跨型互补增益与同型重复惩罚（双软辅/双射核）。</p>
+              <h2 data-i18n="adv_title">Interactive 3-Man Squad Advisor</h2>
+              <p class="muted" id="advisor-subtitle" data-i18n="adv_subtitle_loading">Loading Patch 16.23 M3c mechanics &amp; 8×8 archetype interaction model...</p>
+            </div>
+            <div class="toolbar">
+              <select id="adv-role-filter" class="select-input">
+                <option value="" data-i18n="adv_role_all">Role Filter: Any</option>
+              </select>
+              <select id="adv-sort-select" class="select-input">
+                <option value="total" data-i18n="adv_sort_total">Sort: Predicted Top-3</option>
+                <option value="synergy" data-i18n="adv_sort_synergy">Sort: Excess Synergy</option>
+              </select>
+              <button type="button" id="adv-ban-mode-btn" class="chip" data-i18n="adv_ban_mode_off">Switch to Ban Mode</button>
+              <button type="button" id="adv-clear-btn" class="chip" data-i18n="adv_clear">Reset</button>
             </div>
           </div>
-          <div id="tax-pair-matrix"></div>
+
+          <div class="squad-dock">
+            <div class="squad-slots" id="adv-slots"></div>
+            <div class="squad-bans-bar">
+              <span class="muted" style="font-size:12px;" data-i18n="adv_bans_label">Excluded / Banned:</span>
+              <div id="adv-bans-list" class="chip-list"></div>
+            </div>
+          </div>
+
+          <div class="preset-bar">
+            <span class="muted" style="font-size:12px;" data-i18n="adv_presets_label">Quick Scenarios:</span>
+            <div class="chip-list" id="adv-presets">
+              <button type="button" class="chip" data-preset="875,222" data-i18n="preset_sett_jinx">Sett + Jinx (Fill #3)</button>
+              <button type="button" class="chip" data-preset="157" data-i18n="preset_yasuo">Yasuo Solo (Blueprints)</button>
+              <button type="button" class="chip" data-preset="117,37,267" data-i18n="preset_enchanters">Lulu + Sona + Nami (Double-Enchanter Trap)</button>
+              <button type="button" class="chip" data-preset="875,64" data-i18n="preset_bruisers">Sett + Lee Sin (Fill #3)</button>
+              <button type="button" class="chip" data-preset="516,222,902" data-i18n="preset_ideal">Ornn + Jinx + Milio (Ideal Comp)</button>
+            </div>
+          </div>
+
+          <div class="picker-controls">
+            <input id="adv-picker-search" class="text-input" type="search" data-i18n-ph="adv_search_ph" placeholder="Search champion (EN / ZH / KO)..." />
+            <div class="pill-group" id="adv-picker-arch-pills"></div>
+          </div>
+          <div class="champion-picker-grid" id="adv-picker-grid"></div>
+        </div>
+
+        <div id="advisor-result"></div>
+      </section>
+
+      <!-- TAB 2: 173-Champion Taxonomy & Mechanism Atlas -->
+      <section id="tab-taxonomy" class="tab-panel">
+        <div class="panel-card">
+          <div class="panel-header">
+            <div>
+              <h2 data-i18n="tax_arch_title">8 Realized 3×6 Arena Behavioral Archetypes</h2>
+              <p class="muted" data-i18n="tax_arch_sub">Discovered via soft GMM clustering (cross-region cosine 0.9982 across KR/EUW1/NA1). Click any card to filter.</p>
+            </div>
+          </div>
+          <div id="tax-archetypes-grid" class="archetype-grid"></div>
+        </div>
+
+        <div class="two-col-grid">
+          <div class="panel-card">
+            <div class="panel-header">
+              <div>
+                <h2 data-i18n="tax_pairs_title">8×8 Archetype Pair Excess Synergy</h2>
+                <p class="muted" data-i18n="tax_pairs_sub">Controlling for M0 solo strength via Match-Grouped OOF</p>
+              </div>
+            </div>
+            <div id="tax-pair-matrix" class="mini-list"></div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-header">
+              <div>
+                <h2 data-i18n="tax_triplets_title">3-Man Macro Archetype Triplets</h2>
+                <p class="muted" data-i18n="tax_triplets_sub">Highest &amp; lowest excess Top-3 win rate macro structures</p>
+              </div>
+            </div>
+            <div id="tax-triplets-box" class="mini-list"></div>
+          </div>
         </div>
 
         <div class="panel-card">
           <div class="panel-header">
             <div>
-              <h2>3 人宏观原型阵容谱系 · Macro Role Triplets</h2>
-              <p class="muted">按全队 3 个主原型汇总的超额胜率最优与最差宏观结构。</p>
+              <h2 data-i18n="tax_table_title">173-Champion Empirical Taxonomy &amp; Decomposed Kit Mechanics</h2>
+              <p class="muted" id="tax-count">—</p>
+            </div>
+            <div class="toolbar">
+              <select id="tax-arch-select" class="select-input">
+                <option value="" data-i18n="tax_all_arch">All Archetypes</option>
+              </select>
+              <input id="tax-search" class="text-input sm" type="search" data-i18n-ph="tax_search_ph" placeholder="Search champion or subclass..." />
             </div>
           </div>
-          <div id="tax-triplets-box"></div>
-        </div>
-      </div>
 
-      <div class="panel-card">
-        <div class="panel-header wrap">
-          <div>
-            <h2>173 英雄实证定位、多态熵与技能机制图谱 · Champion Atlas</h2>
-            <p class="muted">对比官方子类与 3×6 实证主/次原型、流派分裂多态熵 H 及客观拆解的技能机制标签（不含海克斯/装备胜率）。</p>
+          <div class="pill-group" id="tax-mech-filters" style="margin-bottom:12px;">
+            <button type="button" class="filter-pill active" data-mech="" data-i18n="codex_all">All</button>
+            <button type="button" class="filter-pill" data-mech="polymorphic">Polymorphic</button>
+            <button type="button" class="filter-pill" data-mech="knockup">Knockup / Engage</button>
+            <button type="button" class="filter-pill" data-mech="ally_hs">Ally Heal / Shield</button>
+            <button type="button" class="filter-pill" data-mech="ally_save">Ally Save / Peel</button>
+            <button type="button" class="filter-pill" data-mech="self_sustain">Self Sustain</button>
+            <button type="button" class="filter-pill" data-mech="invuln">Invuln / Untargetable</button>
+            <button type="button" class="filter-pill" data-mech="anti_tank">Anti-Tank / %HP</button>
+            <button type="button" class="filter-pill" data-mech="execute">Execute / Reset</button>
           </div>
-          <div class="controls">
-            <select id="tax-arch-select" aria-label="Archetype Filter">
-              <option value="">全部实证原型</option>
-            </select>
-            <select id="tax-sort-select" aria-label="Taxonomy Sort">
-              <option value="entropy">按多态熵 H（流派分裂）</option>
-              <option value="win_rate">按 Top3 胜率</option>
-              <option value="avg_placement">按平均名次</option>
-              <option value="games">按样本场次</option>
-            </select>
-            <input id="tax-search" type="search" placeholder="搜索英雄名/官方子类..." />
+
+          <div class="table-wrap">
+            <table class="data-table sortable-table" id="tax-table">
+              <thead>
+                <tr>
+                  <th class="sortable" data-table="taxonomy" data-key="name"><span data-i18n="col_champion">Champion</span> <span class="sort-ind"></span></th>
+                  <th class="sortable" data-table="taxonomy" data-key="official_subclass"><span data-i18n="col_subclass">Official Subclass</span> <span class="sort-ind"></span></th>
+                  <th class="sortable" data-table="taxonomy" data-key="top1_archetype"><span data-i18n="col_archetype">Realized Archetype</span> <span class="sort-ind"></span></th>
+                  <th class="num sortable active-sort desc" data-table="taxonomy" data-key="polymorphism_entropy"><span data-i18n="col_entropy">Entropy H</span> <span class="sort-ind">▼</span></th>
+                  <th class="num sortable" data-table="taxonomy" data-key="games"><span data-i18n="col_games">Games</span> <span class="sort-ind"></span></th>
+                  <th class="num sortable" data-table="taxonomy" data-key="avg_placement"><span data-i18n="col_avg_place">Avg Place</span> <span class="sort-ind"></span></th>
+                  <th class="num sortable" data-table="taxonomy" data-key="win_rate"><span data-i18n="col_win_rate">Top-3 Rate</span> <span class="sort-ind"></span></th>
+                  <th data-i18n="col_mech_badges">Kit Mechanic Badges</th>
+                </tr>
+              </thead>
+              <tbody id="tax-tbody"></tbody>
+            </table>
           </div>
         </div>
+      </section>
 
-        <div class="codex-filters" id="tax-mech-filters">
-          <button class="filter-pill active" data-mech="">全部英雄</button>
-          <button class="filter-pill" data-mech="polymorphic">高多态双流派</button>
-          <button class="filter-pill" data-mech="knockup">击飞/强开</button>
-          <button class="filter-pill" data-mech="ally_hs">队友奶盾</button>
-          <button class="filter-pill" data-mech="ally_save">保命/增速</button>
-          <button class="filter-pill" data-mech="anti_tank">反坦/真伤</button>
-          <button class="filter-pill" data-mech="invuln">无敌/隐身</button>
-          <button class="filter-pill" data-mech="execute">斩杀/刷新</button>
-        </div>
-
-        <div class="codex-count muted" id="tax-count"></div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>英雄 · Champion</th>
-                <th>官方子类</th>
-                <th>3×6 实证主原型 / 次原型</th>
-                <th class="num">多态熵 H</th>
-                <th class="num">场次</th>
-                <th class="num">均名次</th>
-                <th class="num">Top3 胜率</th>
-                <th>细粒度技能机制标签</th>
-              </tr>
-            </thead>
-            <tbody id="tax-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <!-- TAB 3: Champion, Duo Synergy & 3-Man Comp Meta -->
-    <section class="tab-panel" id="tab-meta">
-      <div class="panel-card">
-        <div class="panel-header wrap">
-          <div>
-            <h2>英雄表现概览 · Champion Arena Stats</h2>
-            <p class="muted" id="meta-subtitle">按版本与队列聚合有效斗魂对局的英雄平均名次、胜率（3×6 为前三 / 2×8 为前四）、吃鸡率、Ban 率与分均伤害。</p>
+      <!-- TAB 3: Champions, Duo Cores & 3-Man Comps -->
+      <section id="tab-meta" class="tab-panel">
+        <div class="panel-card">
+          <div class="panel-header">
+            <div>
+              <h2 data-i18n="meta_title">Patch Champions Overview</h2>
+              <p class="muted" data-i18n="meta_sub">Click any column header to sort ascending/descending · Click a champion for full dossier</p>
+            </div>
+            <div class="toolbar">
+              <select id="meta-queue-select" class="select-input"></select>
+              <select id="meta-patch-select" class="select-input"></select>
+              <label class="inline-label">
+                <span data-i18n="meta_min_games">Min Games</span>
+                <input id="meta-min-games" class="num-input" type="number" min="1" max="5000" value="30" />
+              </label>
+              <input id="meta-search" class="text-input sm" type="search" data-i18n-ph="meta_search_ph" placeholder="Search champion..." />
+            </div>
           </div>
-          <div class="controls">
-            <select id="meta-queue-select" aria-label="Queue"></select>
-            <select id="meta-patch-select" aria-label="Patch"></select>
-            <select id="meta-sort-select" aria-label="Sort">
-              <option value="avg_placement">按平均名次 · Avg Placement</option>
-              <option value="win_rate">按胜率(前半区) · Win Rate</option>
-              <option value="top1_rate">按吃鸡率 · Top 1 Rate</option>
-              <option value="games">按登场场次 · Games</option>
-              <option value="ban_rate">按 Ban 率 · Ban Rate</option>
-              <option value="avg_dpm">按分均伤害 · Avg DPM</option>
-            </select>
-            <input id="meta-min-games" type="number" min="1" value="1" title="最小场次" />
-            <input id="meta-search" type="search" placeholder="筛选英雄名（中/英）..." />
+          <div class="table-wrap">
+            <table class="data-table sortable-table" id="champions-table">
+              <thead>
+                <tr>
+                  <th data-i18n="col_rank">#</th>
+                  <th class="sortable" data-table="champions" data-key="name"><span data-i18n="col_champion">Champion</span> <span class="sort-ind"></span></th>
+                  <th class="sortable" data-table="champions" data-key="top1_archetype"><span data-i18n="col_archetype">Realized Archetype</span> <span class="sort-ind"></span></th>
+                  <th class="num sortable" data-table="champions" data-key="games"><span data-i18n="col_games">Games</span> <span class="sort-ind"></span></th>
+                  <th class="num sortable active-sort asc" data-table="champions" data-key="avg_placement"><span data-i18n="col_avg_place">Avg Place</span> <span class="sort-ind">▲</span></th>
+                  <th class="num sortable" data-table="champions" data-key="win_rate"><span id="th-win-rate" data-i18n="col_win_rate">Top-3 Rate</span> <span class="sort-ind"></span></th>
+                  <th class="num sortable" data-table="champions" data-key="top1_rate"><span data-i18n="col_top1_rate">Top-1 (1st)</span> <span class="sort-ind"></span></th>
+                  <th class="num sortable" data-table="champions" data-key="ban_rate"><span data-i18n="col_ban_rate">Ban %</span> <span class="sort-ind"></span></th>
+                  <th class="num sortable" data-table="champions" data-key="kda_val"><span data-i18n="col_kda">K / D / A</span> <span class="sort-ind"></span></th>
+                  <th class="num sortable" data-table="champions" data-key="avg_dpm"><span data-i18n="col_dpm">DPM</span> <span class="sort-ind"></span></th>
+                </tr>
+              </thead>
+              <tbody id="champions-tbody"></tbody>
+            </table>
           </div>
         </div>
 
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>#</th>
-                <th>英雄 · Champion</th>
-                <th>实证定位</th>
-                <th class="num">场次</th>
-                <th class="num">平均名次</th>
-                <th class="num" id="th-win-rate">胜率 (前三)</th>
-                <th class="num">吃鸡率 #1</th>
-                <th class="num">Ban 率</th>
-                <th class="num">均 K/D/A</th>
-                <th class="num">分均伤害 DPM</th>
-              </tr>
-            </thead>
-            <tbody id="champions-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="panel-card">
-        <div class="panel-header wrap">
-          <div>
-            <h2>队内核心双人协同 · Core Teammate Synergy Pairs</h2>
-            <p class="muted">将 3 人小队拆解为队内两两协同核心（每支 3 人队贡献 3 组核心搭档），输入英雄名即可检索最佳队友搭配。</p>
+        <div class="two-col-grid">
+          <div class="panel-card">
+            <div class="panel-header">
+              <h2 data-i18n="meta_duos_title">Teammate Synergy Cores (Top Pairs)</h2>
+              <input id="duo-search" class="text-input sm" type="search" data-i18n-ph="meta_search_ph" placeholder="Search champion..." />
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th data-i18n="col_rank">#</th>
+                    <th data-i18n="col_duo_core">Teammate Core</th>
+                    <th class="num" data-i18n="col_games">Games</th>
+                    <th class="num" data-i18n="col_avg_place">Avg Place</th>
+                    <th class="num" data-i18n="col_win_rate">Top-3 Rate</th>
+                    <th class="num" data-i18n="col_top1_rate">Top-1</th>
+                  </tr>
+                </thead>
+                <tbody id="duos-tbody"></tbody>
+              </table>
+            </div>
           </div>
-          <div class="controls">
-            <input id="duo-search" type="search" placeholder="搜索核心英雄（如 亚索 / 悠米）..." />
-          </div>
-        </div>
 
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>#</th>
-                <th>双人核心 · Synergy Pair</th>
-                <th class="num">场次</th>
-                <th class="num">平均名次</th>
-                <th class="num">胜率</th>
-                <th class="num">吃鸡率 #1</th>
-                <th class="num">小队总均伤</th>
-              </tr>
-            </thead>
-            <tbody id="duos-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="panel-card">
-        <div class="panel-header wrap">
-          <div>
-            <h2>完整三人阵容榜 · Full 3-Champion Squad Comps</h2>
-            <p class="muted">展示完整 3 人（或历史 2 人）小队阵容的实战名次与总伤害表现，支持按单个英雄筛选包含该英雄的完整阵容。</p>
-          </div>
-          <div class="controls">
-            <input id="comp-search" type="search" placeholder="按英雄名筛选完整阵容..." />
-          </div>
-        </div>
-
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>#</th>
-                <th>完整阵容 · Squad Composition</th>
-                <th class="num">规模</th>
-                <th class="num">场次</th>
-                <th class="num">平均名次</th>
-                <th class="num">胜率</th>
-                <th class="num">吃鸡率 #1</th>
-                <th class="num">小队总均伤</th>
-              </tr>
-            </thead>
-            <tbody id="comps-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <!-- TAB 4: Personal Match Review -->
-    <section class="tab-panel" id="tab-review">
-      <div class="panel-card search-card">
-        <div class="panel-header">
-          <div>
-            <h2>个人斗魂战绩复盘 · Personal Arena Match Review</h2>
-            <p class="muted">
-              输入 Riot ID（<code>Name#TAG</code>）查询近期斗魂竞技场（优先 3×6 队列 1750，兼容 1740 / 1700）对局记录，点击任意对局可展开完整 18 人 6 队复盘战报。
-            </p>
-          </div>
-        </div>
-
-        <form id="player-search-form" class="search-bar">
-          <select id="platform-select" aria-label="Platform">
-            <option value="kr">KR (韩国)</option>
-            <option value="na1">NA1 (北美)</option>
-            <option value="euw1">EUW1 (西欧)</option>
-            <option value="eun1">EUN1 (北欧/东欧)</option>
-            <option value="jp1">JP1 (日本)</option>
-            <option value="tw2">TW2 (台湾)</option>
-            <option value="sg2">SG2 (东南亚)</option>
-            <option value="oc1">OC1 (大洋洲)</option>
-            <option value="vn2">VN2 (越南)</option>
-            <option value="br1">BR1 (巴西)</option>
-          </select>
-          <input
-            id="riot-id-input"
-            type="text"
-            placeholder="输入 Riot ID，例如 PlayerName#KR1"
-            autocomplete="off"
-            required
-          />
-          <button type="submit" class="btn-primary" id="search-submit-btn">查询战绩 · Search</button>
-        </form>
-
-        <div class="sample-players" id="sample-players-wrap">
-          <span class="muted">快速预览本地已收录玩家（点击即看）：</span>
-          <div class="chip-list" id="sample-players-list"></div>
-        </div>
-      </div>
-
-      <div id="player-result" class="player-result hidden"></div>
-    </section>
-
-    <!-- TAB 5: Arena Codex (Pure Encyclopedia — No Winrates!) -->
-    <section class="tab-panel" id="tab-codex">
-      <div class="panel-card">
-        <div class="panel-header wrap">
-          <div>
-            <h2>斗魂竞技场图鉴 · Arena Augments &amp; Items Codex</h2>
-            <p class="muted">
-              纯百科资料库（源自 Data Dragon &amp; CommunityDragon），用于查阅海克斯强化与棱彩/竞技场装备效果。按 Riot 政策不展示任何海克斯或装备胜率数据。
-            </p>
-          </div>
-          <div class="controls">
-            <select id="codex-patch-select" aria-label="Static Patch"></select>
-            <div class="subtab-group">
-              <button class="subtab-btn active" data-codex="augments">海克斯强化 · Augments</button>
-              <button class="subtab-btn" data-codex="items">竞技场装备 · Items</button>
+          <div class="panel-card">
+            <div class="panel-header">
+              <h2 data-i18n="meta_comps_title">Full 3-Man Squad Compositions</h2>
+              <input id="comp-search" class="text-input sm" type="search" data-i18n-ph="meta_search_ph" placeholder="Search champion..." />
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th data-i18n="col_rank">#</th>
+                    <th data-i18n="col_full_comp">3-Man Composition</th>
+                    <th class="num" data-i18n="col_games">Games</th>
+                    <th class="num" data-i18n="col_avg_place">Avg Place</th>
+                    <th class="num" data-i18n="col_win_rate">Top-3 Rate</th>
+                    <th class="num" data-i18n="col_top1_rate">Top-1</th>
+                  </tr>
+                </thead>
+                <tbody id="comps-tbody"></tbody>
+              </table>
             </div>
           </div>
         </div>
+      </section>
 
-        <div class="codex-filters" id="codex-augment-filters">
-          <button class="filter-pill active" data-rarity="">全部品质</button>
-          <button class="filter-pill rarity-prismatic" data-rarity="kPrismatic">棱彩 Prismatic</button>
-          <button class="filter-pill rarity-gold" data-rarity="kGold">黄金 Gold</button>
-          <button class="filter-pill rarity-silver" data-rarity="kSilver">白银 Silver</button>
-          <input id="codex-aug-search" type="search" placeholder="搜索海克斯名称或效果关键词..." />
+      <!-- TAB 4: Personal Match Review -->
+      <section id="tab-review" class="tab-panel">
+        <div class="panel-card">
+          <div class="panel-header">
+            <div>
+              <h2 data-i18n="review_title">Personal Arena Match Review</h2>
+              <p class="muted" data-i18n="review_sub">Search Riot ID (Name#Tag) to inspect recent Arena games, augments, and items (hover for full formulas)</p>
+            </div>
+          </div>
+
+          <form id="player-search-form" class="search-form">
+            <select id="platform-select" class="select-input">
+              <option value="kr">KR</option>
+              <option value="euw1">EUW1</option>
+              <option value="na1">NA1</option>
+              <option value="jp1">JP1</option>
+              <option value="eun1">EUN1</option>
+              <option value="oc1">OC1</option>
+              <option value="tw2">TW2</option>
+              <option value="sg2">SG2</option>
+            </select>
+            <input id="riot-id-input" class="text-input" type="text" data-i18n-ph="review_ph" placeholder="Riot ID, e.g. Faker#KR1" required />
+            <button type="submit" id="search-submit-btn" class="primary-btn" data-i18n="review_btn">Search</button>
+          </form>
+
+          <div id="sample-players-wrap" class="sample-bar">
+            <span class="muted" style="font-size:12px;" data-i18n="review_samples">Quick local sample players:</span>
+            <div id="sample-players-list" class="chip-list"></div>
+          </div>
         </div>
 
-        <div class="codex-filters hidden" id="codex-item-filters">
-          <button class="filter-pill active" data-cat="prismatic">棱彩装备 Prismatic</button>
-          <button class="filter-pill" data-cat="arena_variant">竞技场传说装 Arena</button>
-          <button class="filter-pill" data-cat="guardian_starter">守护者出门装 Starter</button>
-          <button class="filter-pill" data-cat="anvil">锻造铁砧 Anvil</button>
-          <input id="codex-item-search" type="search" placeholder="搜索装备名称或属性描述..." />
+        <div id="player-result" class="hidden"></div>
+      </section>
+
+      <!-- TAB 5: Arena Codex (LoLalytics / OP.GG Compact Icon + Name + Rich Hover Tooltip) -->
+      <section id="tab-codex" class="tab-panel">
+        <div class="panel-card">
+          <div class="panel-header">
+            <div>
+              <h2 data-i18n="codex_title">Arena Augments &amp; Items Codex (Pure Encyclopedia)</h2>
+              <p class="muted" data-i18n="codex_sub">Compact icon + name grid. Hover any augment or item to view full formula-resolved details with official Riot stat colors.</p>
+            </div>
+            <div class="toolbar">
+              <div class="subtab-group">
+                <button type="button" class="subtab-btn active" data-codex="augments" data-i18n="codex_augments">Arena Augments</button>
+                <button type="button" class="subtab-btn" data-codex="items" data-i18n="codex_items">Arena &amp; Prismatic Items</button>
+              </div>
+              <select id="codex-patch-select" class="select-input"></select>
+            </div>
+          </div>
+
+          <div id="codex-augment-filters" class="filter-bar">
+            <div class="pill-group">
+              <button type="button" class="filter-pill active" data-rarity="" data-i18n="codex_all">All</button>
+              <button type="button" class="filter-pill tier-prism" data-rarity="kPrismatic" data-i18n="codex_prismatic">Prismatic</button>
+              <button type="button" class="filter-pill tier-gold" data-rarity="kGold" data-i18n="codex_gold">Gold</button>
+              <button type="button" class="filter-pill tier-silver" data-rarity="kSilver" data-i18n="codex_silver">Silver</button>
+              <button type="button" class="filter-pill" data-rarity="kEventChoice" data-i18n="codex_special">Special</button>
+            </div>
+            <input id="codex-aug-search" class="text-input sm" type="search" data-i18n-ph="codex_search_aug" placeholder="Search augment name or effect..." />
+          </div>
+
+          <div id="codex-item-filters" class="filter-bar hidden">
+            <div class="pill-group">
+              <button type="button" class="filter-pill active" data-cat="prismatic" data-i18n="codex_prismatic">Prismatic</button>
+              <button type="button" class="filter-pill" data-cat="anvil" data-i18n="codex_anvil_items">Stat Anvils</button>
+              <button type="button" class="filter-pill" data-cat="arena_variant" data-i18n="codex_arena_var">Arena Tuned</button>
+              <button type="button" class="filter-pill" data-cat="guardian_starter" data-i18n="codex_guardian">Guardian</button>
+              <button type="button" class="filter-pill" data-cat="all_arena" data-i18n="codex_all_arena">All Arena</button>
+            </div>
+            <input id="codex-item-search" class="text-input sm" type="search" data-i18n-ph="codex_search_item" placeholder="Search item name or effect..." />
+          </div>
+
+          <div id="codex-count" class="muted" style="font-size:12px;margin:8px 0 12px;"></div>
+          <div id="codex-grid" class="codex-compact-grid"></div>
+        </div>
+      </section>
+
+      <!-- TAB 6: Local Private Stat Anvil Lab (Hidden unless local_anvil_enabled === true) -->
+      <section id="tab-anvil" class="tab-panel">
+        <div class="panel-card anvil-banner">
+          <h2 style="margin:0 0 4px;" data-i18n="anvil_banner_title">Local Private Stat Anvil Lab (ITT Causal Guardrails)</h2>
+          <p class="muted" style="margin:0;" data-i18n="anvil_banner_sub"></p>
         </div>
 
-        <div class="codex-count muted" id="codex-count"></div>
-        <div class="codex-grid" id="codex-grid"></div>
-      </div>
-    </section>
+        <div class="panel-card">
+          <div class="panel-header">
+            <h2 data-i18n="anvil_regime_title">Squad Risk-Reward by Anvil Count (X = 0 / 1 / 2 / 3)</h2>
+          </div>
+          <div id="anvil-regime-cards" class="regime-grid"></div>
+        </div>
+
+        <div class="panel-card">
+          <div class="panel-header">
+            <div>
+              <h2 data-i18n="anvil_advisor_title">Anchored X ∈ {1, 2, 3} Stat Anvil Squad Advisor</h2>
+              <p class="muted" data-i18n="anvil_advisor_sub"></p>
+            </div>
+            <div class="toolbar">
+              <div class="pill-group" id="anvil-x-pills">
+                <button type="button" class="filter-pill active" data-x="1">X = 1</button>
+                <button type="button" class="filter-pill" data-x="2">X = 2</button>
+                <button type="button" class="filter-pill" data-x="3">X = 3</button>
+              </div>
+              <select id="anvil-goal-select" class="select-input">
+                <option value="top3" data-i18n="anvil_goal_top3">Goal: Top-3 Consistency</option>
+                <option value="top1" data-i18n="anvil_goal_top1">Goal: Top-1 (1st Place) Ceiling</option>
+              </select>
+              <button type="button" id="anvil-clear-btn" class="chip" data-i18n="adv_clear">Reset</button>
+            </div>
+          </div>
+
+          <div class="squad-dock">
+            <div class="squad-slots" id="anvil-slots"></div>
+            <div class="muted" style="font-size:12px;margin-top:6px;" data-i18n="anvil_toggle_hint">Click role badge to toggle Anvil / Escort</div>
+          </div>
+
+          <div class="picker-controls">
+            <input id="anvil-picker-search" class="text-input" type="search" data-i18n-ph="adv_search_ph" placeholder="Search champion..." />
+          </div>
+          <div class="champion-picker-grid compact" id="anvil-picker-grid"></div>
+        </div>
+
+        <div id="anvil-rec-result"></div>
+
+        <div class="panel-card">
+          <div class="panel-header">
+            <div>
+              <h2 data-i18n="anvil_table_title">173-Champion Single-Champion Stat Anvil ITT Differential Leaderboard</h2>
+              <p class="muted" data-i18n="anvil_table_sub"></p>
+            </div>
+            <div class="toolbar">
+              <select id="anvil-tier-filter" class="select-input">
+                <option value="" data-i18n="anvil_tier_all">All Anvil Tiers</option>
+                <option value="S-锻体天选" data-anvil-tier="S-锻体天选">S · Anvil Chosen</option>
+                <option value="A-搏鸡利器" data-anvil-tier="A-搏鸡利器">A · Top-1 Gamble</option>
+                <option value="B-可玩过渡" data-anvil-tier="B-可玩过渡">B · Playable</option>
+                <option value="C-常规更稳" data-anvil-tier="C-常规更稳">C · Standard Better</option>
+              </select>
+              <label class="inline-label">
+                <span data-i18n="anvil_min_games">Min Anvil Games</span>
+                <input id="anvil-min-games" class="num-input" type="number" min="0" max="500" value="30" />
+              </label>
+              <input id="anvil-table-search" class="text-input sm" type="search" data-i18n-ph="meta_search_ph" placeholder="Search champion..." />
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table sortable-table" id="anvil-table">
+              <thead>
+                <tr>
+                  <th data-i18n="col_rank">#</th>
+                  <th class="sortable" data-table="anvil" data-key="name"><span data-i18n="col_champion">Champion</span> <span class="sort-ind"></span></th>
+                  <th class="sortable" data-table="anvil" data-key="anvil_tier"><span data-i18n="col_anvil_tier">Anvil Tier</span> <span class="sort-ind"></span></th>
+                  <th class="sortable" data-table="anvil" data-key="top1_archetype"><span data-i18n="col_archetype">Archetype</span> <span class="sort-ind"></span></th>
+                  <th class="num sortable" data-table="anvil" data-key="anvil_itt_games"><span data-i18n="col_anvil_games">Anvil Games</span> <span class="sort-ind"></span></th>
+                  <th class="num sortable" data-table="anvil" data-key="eb_sb_completion_rate"><span data-i18n="col_sb_rate">Shardblade %</span> <span class="sort-ind"></span></th>
+                  <th class="num sortable" data-table="anvil" data-key="eb_anvil_top3"><span data-i18n="col_itt_top3">ITT Top-3</span> <span class="sort-ind"></span></th>
+                  <th class="num sortable" data-table="anvil" data-key="eb_itt_lift_top3"><span data-i18n="col_lift_top3">Lift Top-3</span> <span class="sort-ind"></span></th>
+                  <th class="num sortable" data-table="anvil" data-key="eb_anvil_top1"><span data-i18n="col_itt_top1">ITT Top-1</span> <span class="sort-ind"></span></th>
+                  <th class="num sortable active-sort desc" data-table="anvil" data-key="eb_itt_lift_top1"><span data-i18n="col_lift_top1">Lift Top-1</span> <span class="sort-ind">▼</span></th>
+                  <th class="num sortable" data-table="anvil" data-key="cond_sb_top1"><span data-i18n="col_cond_top1">Cond Top-1*</span> <span class="sort-ind"></span></th>
+                  <th class="num sortable" data-table="anvil" data-key="eb_escort_x1_top3"><span data-i18n="col_escort_x1">X=1 Escort</span> <span class="sort-ind"></span></th>
+                  <th class="num sortable" data-table="anvil" data-key="eb_escort_x2_top3"><span data-i18n="col_escort_x2">X=2 Escort</span> <span class="sort-ind"></span></th>
+                </tr>
+              </thead>
+              <tbody id="anvil-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </div>
   </main>
 
   <!-- Match Detail Modal -->
-  <div class="modal-backdrop hidden" id="match-modal" role="dialog" aria-modal="true">
-    <div class="modal-content">
-      <div class="modal-header">
+  <div id="match-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
         <div>
-          <h3 id="modal-title">对局详情</h3>
-          <p class="muted" id="modal-subtitle"></p>
+          <h3 id="modal-title" style="margin:0;" data-i18n="modal_default_title">Match Detail</h3>
+          <p id="modal-subtitle" class="muted" style="margin:4px 0 0;font-size:12px;"></p>
         </div>
-        <button class="icon-close" id="modal-close" aria-label="Close">×</button>
+        <button type="button" id="modal-close" class="modal-close" data-i18n-aria="modal_close_aria" aria-label="Close">×</button>
       </div>
-      <div class="modal-body" id="modal-body"></div>
+      <div id="modal-body" class="modal-body"></div>
     </div>
   </div>
 
-  <!-- Official Riot Legal Jibber Jabber Footer -->
-  <footer class="footer">
+  <!-- Global Floating Rich Tooltip (LoLalytics / OP.GG style) -->
+  <div id="rich-tooltip" class="rich-tooltip hidden" role="tooltip"></div>
+
+  <footer class="site-footer">
     <div class="container">
-      <p class="legal-en">
-        <strong>LoL Arena Review (z-foundry.com/lol-arena)</strong> isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.
-      </p>
-      <p class="legal-zh">
-        开源个人研究项目 · 数据源自 Riot Games Official API、Data Dragon 与 CommunityDragon ·
-        <a href="https://github.com/0Pinky0/LoL-Analysis" target="_blank" rel="noopener">GitHub: 0Pinky0/LoL-Analysis</a>
+      <p data-i18n="disclaimer_footer">
+        LoL Arena Analytics isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.
       </p>
     </div>
   </footer>
 
+  <script src="./assets/i18n.js"></script>
+  <script src="./assets/tooltip.js"></script>
   <script src="./assets/app.js"></script>
 </body>
 </html>

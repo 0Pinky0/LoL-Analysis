@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import numpy as np
 import polars as pl
@@ -162,3 +163,48 @@ def test_anvil_advisor_anchored_recommendations_and_assignments() -> None:
     assert "## 1. 不同锻体人数（X = 0 / 1 / 2 / 3）" in md
     assert "## 3. 锚定 X ∈ {1, 2, 3} 锻体后" in md
     assert "## 4. 分模式锻体阵容模型 Match-Grouped 5-Fold CV 无泄漏检验" in md
+
+    # Multilingual check for StatAnvilAdvisor (en / ko / zh)
+    adv.enrich_champion_i18n(
+        {
+            1: {"name_en": "Ornn", "name_ko": "오른"},
+            2: {"name_en": "Alistar", "name_ko": "알리스타"},
+            3: {"name_en": "Jinx", "name_ko": "징크스"},
+            4: {"name_en": "Caitlyn", "name_ko": "케이틀린"},
+            5: {"name_en": "Syndra", "name_ko": "신드라"},
+            6: {"name_en": "Ahri", "name_ko": "아리"},
+            7: {"name_en": "Lulu", "name_ko": "룰루"},
+            8: {"name_en": "Nami", "name_ko": "나미"},
+            9: {"name_en": "Chogath", "name_ko": "초가스"},
+        }
+    )
+    cjk_re = re.compile(r"[\u4e00-\u9fff]")
+    hangul_re = re.compile(r"[\uac00-\ud7a3]")
+
+    assigns_en = adv.evaluate_anvil_assignments([1, 3, 7], anvil_slots=1, goal="top3", lang="en")
+    rec_en = adv.recommend_third_anchored(
+        fixed_anvil_ids=[], fixed_escort_ids=[1, 3], anvil_slots=1, goal="top1", top_n=5, lang="en"
+    )
+    en_texts = (
+        [n for a in assigns_en for n in a.notes]
+        + rec_en.shift_insights
+        + [r for c in rec_en.recommendations for r in c.reasons]
+    )
+    assert en_texts
+    for txt in en_texts:
+        assert not cjk_re.search(txt), f"Unexpected Chinese in EN anvil text: {txt}"
+        assert not hangul_re.search(txt), f"Unexpected Hangul in EN anvil text: {txt}"
+
+    assigns_ko = adv.evaluate_anvil_assignments([1, 3, 7], anvil_slots=1, goal="top3", lang="ko")
+    rec_ko = adv.recommend_third_anchored(
+        fixed_anvil_ids=[5], fixed_escort_ids=[1], anvil_slots=1, goal="top3", top_n=5, lang="ko"
+    )
+    ko_texts = (
+        [n for a in assigns_ko for n in a.notes]
+        + rec_ko.shift_insights
+        + [r for c in rec_ko.recommendations for r in c.reasons]
+    )
+    assert ko_texts
+    assert any(hangul_re.search(txt) for txt in ko_texts)
+    for txt in ko_texts:
+        assert not cjk_re.search(txt), f"Unexpected Chinese in KO anvil text: {txt}"

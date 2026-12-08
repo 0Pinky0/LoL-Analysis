@@ -66,8 +66,10 @@ def create_app(
         return service.get_health()
 
     @app.get("/api/overview")
-    def overview() -> dict[str, Any]:
-        return service.get_overview()
+    def overview(
+        lang: str = Query(default="en", pattern="^(en|zh|ko)$"),
+    ) -> dict[str, Any]:
+        return service.get_overview(lang=lang)
 
     @app.get("/api/champions")
     def champions(
@@ -145,24 +147,38 @@ def create_app(
         riot_id: str = Query(..., min_length=3),
         platform: str = Query(default="kr"),
         mode: str = Query(default="auto", pattern="^(auto|local)$"),
+        lang: str = Query(default="en", pattern="^(en|zh|ko)$"),
     ) -> dict[str, Any]:
         try:
-            return service.search_player_review(riot_id=riot_id, platform=platform, mode=mode)
+            return service.search_player_review(
+                riot_id=riot_id, platform=platform, mode=mode, lang=lang
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/matches/{match_id}")
-    def match_detail(match_id: str) -> dict[str, Any]:
-        detail = service.get_match_detail(match_id)
+    def match_detail(
+        match_id: str,
+        lang: str = Query(default="en", pattern="^(en|zh|ko)$"),
+    ) -> dict[str, Any]:
+        detail = service.get_match_detail(match_id, lang=lang)
         if detail is None:
-            raise HTTPException(status_code=404, detail=f"Match {match_id} not found.")
+            msg = (
+                f"未找到对局 {match_id}。"
+                if lang == "zh"
+                else f"매치 {match_id}을(를) 찾을 수 없습니다."
+                if lang == "ko"
+                else f"Match {match_id} not found."
+            )
+            raise HTTPException(status_code=404, detail=msg)
         return detail
 
     @app.get("/api/advisor/champions")
     def advisor_champions(
         patch: str | None = Query(default=None),
+        lang: str = Query(default="en", pattern="^(en|zh|ko)$"),
     ) -> dict[str, Any]:
-        return service.get_advisor_champions(patch=patch)
+        return service.get_advisor_champions(patch=patch, lang=lang)
 
     @app.get("/api/advisor/recommend")
     def advisor_recommend(
@@ -172,6 +188,7 @@ def create_app(
         sort: str = Query(default="total", pattern="^(total|synergy)$"),
         top: int = Query(default=15, ge=1, le=40),
         patch: str | None = Query(default=None),
+        lang: str = Query(default="en", pattern="^(en|zh|ko)$"),
     ) -> dict[str, Any]:
         pick_list = [p.strip() for p in picks.split(",") if p.strip()]
         ban_list = [b.strip() for b in bans.split(",") if b.strip()]
@@ -183,6 +200,7 @@ def create_app(
                 sort_by=sort,
                 top=top,
                 patch=patch,
+                lang=lang,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -194,6 +212,7 @@ def create_app(
         mechanic: str = Query(default=""),
         search: str = Query(default=""),
         sort: str = Query(default="entropy", pattern="^(entropy|win_rate|avg_placement|games)$"),
+        lang: str = Query(default="en", pattern="^(en|zh|ko)$"),
     ) -> dict[str, Any]:
         return service.get_taxonomy_atlas(
             patch=patch,
@@ -201,6 +220,71 @@ def create_app(
             mechanic=mechanic,
             search=search,
             sort_by=sort,
+            lang=lang,
         )
+
+    @app.get("/api/champions/{champion_id}")
+    def champion_detail(
+        champion_id: int,
+        patch: str | None = Query(default=None),
+        queue_id: int | None = Query(default=1750),
+        lang: str = Query(default="en", pattern="^(en|zh|ko)$"),
+    ) -> dict[str, Any]:
+        detail = service.get_champion_detail(
+            champion_id, patch=patch, queue_id=queue_id, lang=lang
+        )
+        if detail is None:
+            msg = (
+                f"未找到英雄 {champion_id}。"
+                if lang == "zh"
+                else f"챔피언 {champion_id}을(를) 찾을 수 없습니다."
+                if lang == "ko"
+                else f"Champion {champion_id} not found."
+            )
+            raise HTTPException(status_code=404, detail=msg)
+        return detail
+
+    @app.get("/api/anvil/overview")
+    def anvil_overview(
+        patch: str | None = Query(default=None),
+        lang: str = Query(default="en", pattern="^(en|zh|ko)$"),
+    ) -> dict[str, Any]:
+        try:
+            return service.get_anvil_overview(patch=patch, lang=lang)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @app.get("/api/anvil/recommend")
+    def anvil_recommend(
+        picks: str = Query(..., min_length=1, description="Comma-separated 2 or 3 champion IDs or names."),
+        anvil_slots: int = Query(default=1, ge=1, le=3),
+        fixed_anvils: str = Query(default=""),
+        fixed_escorts: str = Query(default=""),
+        bans: str = Query(default=""),
+        goal: str = Query(default="top3", pattern="^(top3|top1)$"),
+        top: int = Query(default=15, ge=1, le=40),
+        patch: str | None = Query(default=None),
+        lang: str = Query(default="en", pattern="^(en|zh|ko)$"),
+    ) -> dict[str, Any]:
+        pick_list = [p.strip() for p in picks.split(",") if p.strip()]
+        fa_list = [x.strip() for x in fixed_anvils.split(",") if x.strip()]
+        fe_list = [x.strip() for x in fixed_escorts.split(",") if x.strip()]
+        ban_list = [b.strip() for b in bans.split(",") if b.strip()]
+        try:
+            return service.get_anvil_recommendation(
+                picks=pick_list,
+                anvil_slots=anvil_slots,
+                fixed_anvils=fa_list,
+                fixed_escorts=fe_list,
+                bans=ban_list,
+                goal=goal,
+                top=top,
+                patch=patch,
+                lang=lang,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return app

@@ -1073,18 +1073,29 @@ def serve(
     host: str | None = typer.Option(None, "--host", help="Bind host (default from settings: 127.0.0.1)."),
     port: int | None = typer.Option(None, "--port", help="Bind port (default from settings: 8000)."),
     reload: bool = typer.Option(False, "--reload", help="Enable auto-reload for local development."),
+    enable_local_anvil: bool = typer.Option(
+        False,
+        "--enable-local-anvil",
+        help="Enable local-only private Stat Anvil Lab endpoints & tab (never use on public deployments).",
+    ),
     config: Path | None = typer.Option(None, "--config", "-c"),
 ) -> None:
-    """Start the Riot-compliant Arena Review Web Demo (FastAPI + Uvicorn)."""
+    """Start the Arena Review Web Demo (FastAPI + Uvicorn)."""
+    import os
+
     import uvicorn
 
     from lol_analysis.web.app import create_app
 
     settings = _get_settings(config)
+    if enable_local_anvil:
+        settings.web.enable_local_anvil = True
+        os.environ["LOL_ENABLE_LOCAL_ANVIL"] = "1"
     bind_host = host or settings.web.host
     bind_port = port or settings.web.port
+    mode_tag = " [yellow](LOCAL PRIVATE ANVIL LAB ENABLED)[/yellow]" if settings.web.enable_local_anvil else ""
     console.print(
-        f"[bold green]启动 LoL Arena Web Demo[/bold green] | "
+        f"[bold green]启动 LoL Arena Web Demo[/bold green]{mode_tag} | "
         f"本地地址: [cyan]http://{bind_host}:{bind_port}/[/cyan] | "
         f"线上反代路径: [cyan]https://z-foundry.com{settings.web.base_path}/[/cyan]"
     )

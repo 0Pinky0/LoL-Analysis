@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import polars as pl
 import pytest
@@ -85,3 +86,69 @@ def test_advisor_evaluate_recommend_and_swap() -> None:
     swaps = adv.suggest_swaps([2, 7, 8], top_n=3)
     assert len(swaps) >= 1
     assert swaps[0].delta_win_rate > 0.0
+
+
+def test_advisor_multilingual_en_zh_ko_and_korean_resolution() -> None:
+    adv = _build_synthetic_advisor()
+    ko_names = {
+        1: ("Ornn", "오른"),
+        2: ("Alistar", "알리스타"),
+        3: ("Jinx", "징크스"),
+        4: ("Caitlyn", "케이틀린"),
+        5: ("Syndra", "신드라"),
+        6: ("Ahri", "아리"),
+        7: ("Lulu", "룰루"),
+        8: ("Nami", "나미"),
+        9: ("Chogath", "초가스"),
+    }
+    adv.enrich_champion_i18n(
+        {
+            cid: {"name_en": en, "name_ko": ko, "title_en": "", "title_ko": ""}
+            for cid, (en, ko) in ko_names.items()
+        }
+    )
+
+    assert adv.resolve_champion("징크스", lang="ko") == 3
+    assert adv.resolve_champion("오른", lang="ko") == 1
+
+    cjk_re = re.compile(r"[\u4e00-\u9fff]")
+    hangul_re = re.compile(r"[\uac00-\ud7a3]")
+
+    # English: zero Chinese or Hangul characters in any generated text
+    rec_en = adv.recommend_third([1, 3], exclude=[9], top_n=4, bottom_n=2, lang="en")
+    ev_en = adv.evaluate_squad([2, 7, 8], lang="en")
+    sp_en = adv.recommend_from_one(3, top_n=4, n_blueprints=2, lang="en")
+    sw_en = adv.suggest_swaps([2, 7, 8], top_n=2, lang="en")
+
+    en_texts = (
+        rec_en.core_diagnosis
+        + [r for cand in rec_en.recommendations for r in cand.reasons + cand.warnings]
+        + [p["pair"] for cand in rec_en.recommendations for p in cand.pair_evidence]
+        + ev_en.strengths
+        + ev_en.warnings
+        + list(ev_en.axis_contributions_win.keys())
+        + [p["pair"] for p in ev_en.pair_evidence]
+        + [r for bp in sp_en.blueprints for r in bp.summary_reasons]
+        + [r for sw in sw_en for r in sw.reasons]
+    )
+    assert en_texts
+    for txt in en_texts:
+        assert not cjk_re.search(txt), f"Unexpected Chinese in EN text: {txt}"
+        assert not hangul_re.search(txt), f"Unexpected Hangul in EN text: {txt}"
+
+    # Korean: zero Chinese characters, and Hangul present
+    rec_ko = adv.recommend_third([1, 3], exclude=[9], top_n=4, bottom_n=2, lang="ko")
+    ev_ko = adv.evaluate_squad([2, 7, 8], lang="ko")
+    ko_texts = (
+        rec_ko.core_diagnosis
+        + [r for cand in rec_ko.recommendations for r in cand.reasons + cand.warnings]
+        + [p["pair"] for cand in rec_ko.recommendations for p in cand.pair_evidence]
+        + ev_ko.strengths
+        + ev_ko.warnings
+        + list(ev_ko.axis_contributions_win.keys())
+        + [p["pair"] for p in ev_ko.pair_evidence]
+    )
+    assert ko_texts
+    assert any(hangul_re.search(txt) for txt in ko_texts)
+    for txt in ko_texts:
+        assert not cjk_re.search(txt), f"Unexpected Chinese in KO text: {txt}"

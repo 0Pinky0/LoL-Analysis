@@ -23,6 +23,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from lol_analysis.config import Settings
+from lol_analysis.static_data.tooltip_parser import (
+    markup_to_plain_text,
+    render_augment_tooltip,
+    render_item_tooltip,
+    riot_markup_to_rich_html,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +55,43 @@ RARITY_ZH_MAP: dict[str, str] = {
     "kPrismatic": "棱彩",
     "kEventChoice": "事件/特殊",
 }
+
+RARITY_EN_MAP: dict[str, str] = {
+    "kSilver": "Silver",
+    "kGold": "Gold",
+    "kPrismatic": "Prismatic",
+    "kEventChoice": "Special",
+}
+
+RARITY_KO_MAP: dict[str, str] = {
+    "kSilver": "실버",
+    "kGold": "골드",
+    "kPrismatic": "프리즘",
+    "kEventChoice": "특수",
+}
+
+_STRINGTABLE_KEEP_PREFIXES = (
+    "item_",
+    "cherry_",
+    "arena_",
+)
+
+
+def _filter_stringtable(raw: dict[str, Any] | None) -> dict[str, str]:
+    """Keep only Arena/Item/Cherry keys from the 30MB Riot stringtable (lowers size ~20x)."""
+    if not isinstance(raw, dict):
+        return {}
+    entries = raw.get("entries", raw)
+    if not isinstance(entries, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in entries.items():
+        if not isinstance(v, str):
+            continue
+        low = str(k).lower()
+        if low.startswith(_STRINGTABLE_KEEP_PREFIXES):
+            out[low] = v
+    return out
 
 
 def normalize_patch(version_str: str) -> str:
@@ -213,7 +256,7 @@ class StaticDataSyncer:
         raw_patch_dir = self.settings.static_dir_path / "raw" / patch
         raw_patch_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. Fetch Data Dragon payloads
+        # 1. Fetch Data Dragon payloads (ZH, EN, KO)
         dd_champs_zh = self._get_json(f"{DDRAGON_BASE}/cdn/{dd_ver}/data/{loc_dd}/champion.json")
         dd_items_zh = self._get_json(f"{DDRAGON_BASE}/cdn/{dd_ver}/data/{loc_dd}/item.json")
         dd_spells_zh = self._get_json(f"{DDRAGON_BASE}/cdn/{dd_ver}/data/{loc_dd}/summoner.json")
@@ -234,9 +277,15 @@ class StaticDataSyncer:
             else None
         )
 
-        # 2. Fetch CommunityDragon payloads (Arena augments, Arena items, Queues)
+        dd_champs_ko = self._get_json_optional(
+            f"{DDRAGON_BASE}/cdn/{dd_ver}/data/ko_KR/champion.json"
+        )
+        dd_items_ko = self._get_json_optional(f"{DDRAGON_BASE}/cdn/{dd_ver}/data/ko_KR/item.json")
+
+        # 2. Fetch CommunityDragon payloads (Arena augments, Arena items, Queues in ZH/EN/KO)
         cd_plugin_zh = f"{CDRAGON_BASE}/{cd_ver}/plugins/rcp-be-lol-game-data/global/{loc_cd}/v1"
         cd_plugin_en = f"{CDRAGON_BASE}/{cd_ver}/plugins/rcp-be-lol-game-data/global/default/v1"
+        cd_plugin_ko = f"{CDRAGON_BASE}/{cd_ver}/plugins/rcp-be-lol-game-data/global/ko_kr/v1"
 
         cd_queues_zh = self._get_json(f"{cd_plugin_zh}/queues.json")
         cd_items_zh = self._get_json(f"{cd_plugin_zh}/items.json")
@@ -253,8 +302,54 @@ class StaticDataSyncer:
             else None
         )
 
+        cd_items_ko = self._get_json_optional(f"{cd_plugin_ko}/items.json")
+        cd_cherry_augs_ko = self._get_json_optional(f"{cd_plugin_ko}/cherry-augments.json")
+        cd_arena_ko = self._get_json_optional(f"{CDRAGON_BASE}/{cd_ver}/cdragon/arena/ko_kr.json")
+
+        # 2b. Optional Game bin & localized stringtables to resolve dynamic formulas (items & augments)
+        cd_items_bin = self._get_json_optional(f"{CDRAGON_BASE}/{cd_ver}/game/items.cdtb.bin.json")
+        if cd_items_bin is None and cd_ver != "latest":
+            cd_items_bin = self._get_json_optional(f"{CDRAGON_BASE}/latest/game/items.cdtb.bin.json")
+
+        st_en = _filter_stringtable(
+            self._get_json_optional(
+                f"{CDRAGON_BASE}/{cd_ver}/game/en_us/data/menu/en_us/lol.stringtable.json"
+            )
+            or (
+                self._get_json_optional(
+                    f"{CDRAGON_BASE}/latest/game/en_us/data/menu/en_us/lol.stringtable.json"
+                )
+                if cd_ver != "latest"
+                else None
+            )
+        )
+        st_zh = _filter_stringtable(
+            self._get_json_optional(
+                f"{CDRAGON_BASE}/{cd_ver}/game/zh_cn/data/menu/en_us/lol.stringtable.json"
+            )
+            or (
+                self._get_json_optional(
+                    f"{CDRAGON_BASE}/latest/game/zh_cn/data/menu/en_us/lol.stringtable.json"
+                )
+                if cd_ver != "latest"
+                else None
+            )
+        )
+        st_ko = _filter_stringtable(
+            self._get_json_optional(
+                f"{CDRAGON_BASE}/{cd_ver}/game/ko_kr/data/menu/en_us/lol.stringtable.json"
+            )
+            or (
+                self._get_json_optional(
+                    f"{CDRAGON_BASE}/latest/game/ko_kr/data/menu/en_us/lol.stringtable.json"
+                )
+                if cd_ver != "latest"
+                else None
+            )
+        )
+
         # Save raw snapshots for reproducibility
-        raw_files = {
+        raw_files: dict[str, Any] = {
             f"ddragon_champion_{loc_dd}.json": dd_champs_zh,
             f"ddragon_item_{loc_dd}.json": dd_items_zh,
             f"ddragon_summoner_{loc_dd}.json": dd_spells_zh,
@@ -262,18 +357,47 @@ class StaticDataSyncer:
             f"cdragon_items_{loc_cd}.json": cd_items_zh,
             f"cdragon_cherry_augments_{loc_cd}.json": cd_cherry_augs_zh,
         }
+        if dd_champs_en is not None:
+            raw_files["ddragon_champion_en_US.json"] = dd_champs_en
+        if dd_champs_ko is not None:
+            raw_files["ddragon_champion_ko_KR.json"] = dd_champs_ko
         if cd_arena_zh is not None:
             raw_files[f"cdragon_arena_{loc_cd}.json"] = cd_arena_zh
+        if cd_arena_en is not None:
+            raw_files["cdragon_arena_en_us.json"] = cd_arena_en
+        if cd_arena_ko is not None:
+            raw_files["cdragon_arena_ko_kr.json"] = cd_arena_ko
         for fname, payload in raw_files.items():
             (raw_patch_dir / fname).write_text(
                 json.dumps(payload, ensure_ascii=False), encoding="utf-8"
             )
 
         # 3. Build & write Silver dimension Parquets
-        champions_rows = build_champion_rows(patch, dd_champs_zh, dd_champs_en)
-        items_rows = build_item_rows(patch, dd_items_zh, dd_items_en, cd_items_zh, cd_items_en)
+        champions_rows = build_champion_rows(patch, dd_champs_zh, dd_champs_en, dd_champs_ko)
+        items_rows = build_item_rows(
+            patch,
+            dd_items_zh,
+            dd_items_en,
+            cd_items_zh,
+            cd_items_en,
+            dd_items_ko=dd_items_ko,
+            cd_items_ko=cd_items_ko,
+            cd_items_bin=cd_items_bin,
+            stringtable_en=st_en,
+            stringtable_zh=st_zh,
+            stringtable_ko=st_ko,
+        )
         augments_rows = build_augment_rows(
-            patch, cd_cherry_augs_zh, cd_cherry_augs_en, cd_arena_zh, cd_arena_en
+            patch,
+            cd_cherry_augs_zh,
+            cd_cherry_augs_en,
+            cd_arena_zh,
+            cd_arena_en,
+            cd_cherry_ko=cd_cherry_augs_ko,
+            cd_arena_ko=cd_arena_ko,
+            stringtable_en=st_en,
+            stringtable_zh=st_zh,
+            stringtable_ko=st_ko,
         )
         queues_rows = build_queue_rows(patch, cd_queues_zh)
         spells_rows = build_summoner_spell_rows(patch, dd_spells_zh, dd_spells_en)
@@ -338,6 +462,9 @@ CHAMPIONS_SCHEMA = pa.schema(
         ("name_zh", pa.string()),
         ("title_zh", pa.string()),
         ("name_en", pa.string()),
+        ("title_en", pa.string()),
+        ("name_ko", pa.string()),
+        ("title_ko", pa.string()),
         ("tags_json", pa.string()),
         ("partype", pa.string()),
         ("hp", pa.float64()),
@@ -356,6 +483,7 @@ ITEMS_SCHEMA = pa.schema(
         ("item_id", pa.int32()),
         ("name_zh", pa.string()),
         ("name_en", pa.string()),
+        ("name_ko", pa.string()),
         ("item_category", pa.string()),
         ("is_arena_item", pa.bool_()),
         ("price_total", pa.int32()),
@@ -366,6 +494,11 @@ ITEMS_SCHEMA = pa.schema(
         ("to_items_json", pa.string()),
         ("stats_json", pa.string()),
         ("description_plain", pa.string()),
+        ("desc_plain_en", pa.string()),
+        ("desc_plain_ko", pa.string()),
+        ("rich_en", pa.string()),
+        ("rich_zh", pa.string()),
+        ("rich_ko", pa.string()),
         ("icon_path", pa.string()),
         ("source", pa.string()),
     ]
@@ -378,13 +511,20 @@ AUGMENTS_SCHEMA = pa.schema(
         ("api_name", pa.string()),
         ("name_zh", pa.string()),
         ("name_en", pa.string()),
+        ("name_ko", pa.string()),
         ("rarity", pa.string()),
         ("rarity_zh", pa.string()),
+        ("rarity_en", pa.string()),
+        ("rarity_ko", pa.string()),
         ("in_arena_core", pa.bool_()),
         ("display_tags_json", pa.string()),
         ("desc_zh", pa.string()),
         ("tooltip_zh", pa.string()),
         ("desc_en", pa.string()),
+        ("desc_ko", pa.string()),
+        ("rich_en", pa.string()),
+        ("rich_zh", pa.string()),
+        ("rich_ko", pa.string()),
         ("data_values_json", pa.string()),
         ("icon_small", pa.string()),
         ("icon_large", pa.string()),
@@ -423,12 +563,16 @@ def build_champion_rows(
     patch: str,
     dd_champs_zh: dict[str, Any],
     dd_champs_en: dict[str, Any] | None,
+    dd_champs_ko: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     en_map: dict[str, dict[str, Any]] = (dd_champs_en or {}).get("data", {})
+    ko_map: dict[str, dict[str, Any]] = (dd_champs_ko or {}).get("data", {})
     rows: list[dict[str, Any]] = []
     for champ_key, obj in dd_champs_zh.get("data", {}).items():
         stats = obj.get("stats", {}) or {}
         en_obj = en_map.get(champ_key, {})
+        ko_obj = ko_map.get(champ_key, {})
+        name_en = str(en_obj.get("name", obj.get("id", champ_key)))
         rows.append(
             {
                 "patch": patch,
@@ -436,7 +580,10 @@ def build_champion_rows(
                 "champion_key": str(obj.get("id", champ_key)),
                 "name_zh": str(obj.get("name", "")),
                 "title_zh": str(obj.get("title", "")),
-                "name_en": str(en_obj.get("name", obj.get("id", champ_key))),
+                "name_en": name_en,
+                "title_en": str(en_obj.get("title", "")),
+                "name_ko": str(ko_obj.get("name", name_en)),
+                "title_ko": str(ko_obj.get("title", "")),
                 "tags_json": json.dumps(obj.get("tags", []), ensure_ascii=False),
                 "partype": str(obj.get("partype", "")),
                 "hp": float(stats.get("hp", 0.0)),
@@ -458,8 +605,15 @@ def build_item_rows(
     dd_items_en: dict[str, Any] | None,
     cd_items_zh: list[dict[str, Any]],
     cd_items_en: list[dict[str, Any]] | None,
+    *,
+    dd_items_ko: dict[str, Any] | None = None,
+    cd_items_ko: list[dict[str, Any]] | None = None,
+    cd_items_bin: dict[str, Any] | None = None,
+    stringtable_en: dict[str, str] | None = None,
+    stringtable_zh: dict[str, str] | None = None,
+    stringtable_ko: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Merge CDragon items (includes 22xxxx/44xxxx Arena items) with DDragon items."""
+    """Merge CDragon items (includes 22xxxx/44xxxx Arena items) with DDragon & items.cdtb formulas."""
     dd_zh_map: dict[int, dict[str, Any]] = {
         int(k): v for k, v in (dd_items_zh.get("data", {}) or {}).items() if str(k).isdigit()
     }
@@ -468,12 +622,21 @@ def build_item_rows(
         for k, v in ((dd_items_en or {}).get("data", {}) or {}).items()
         if str(k).isdigit()
     }
+    dd_ko_map: dict[int, dict[str, Any]] = {
+        int(k): v
+        for k, v in ((dd_items_ko or {}).get("data", {}) or {}).items()
+        if str(k).isdigit()
+    }
     cd_zh_map: dict[int, dict[str, Any]] = {
         int(it["id"]): it for it in cd_items_zh if isinstance(it, dict) and "id" in it
     }
     cd_en_map: dict[int, dict[str, Any]] = {
         int(it["id"]): it for it in (cd_items_en or []) if isinstance(it, dict) and "id" in it
     }
+    cd_ko_map: dict[int, dict[str, Any]] = {
+        int(it["id"]): it for it in (cd_items_ko or []) if isinstance(it, dict) and "id" in it
+    }
+    bin_map: dict[str, Any] = cd_items_bin if isinstance(cd_items_bin, dict) else {}
 
     all_ids = sorted(set(dd_zh_map) | set(cd_zh_map))
     rows: list[dict[str, Any]] = []
@@ -482,9 +645,13 @@ def build_item_rows(
         dd = dd_zh_map.get(item_id)
         cd_en = cd_en_map.get(item_id)
         dd_en = dd_en_map.get(item_id)
+        cd_ko = cd_ko_map.get(item_id)
+        dd_ko = dd_ko_map.get(item_id)
+        bin_item = bin_map.get(f"Items/{item_id}")
 
         name_zh = str((cd or {}).get("name") or (dd or {}).get("name") or "")
         name_en = str((cd_en or {}).get("name") or (dd_en or {}).get("name") or name_zh)
+        name_ko = str((cd_ko or {}).get("name") or (dd_ko or {}).get("name") or name_en)
 
         dd_gold = (dd or {}).get("gold", {}) or {}
         price_total = int(
@@ -509,14 +676,38 @@ def build_item_rows(
         to_items = (cd or {}).get("to") or [
             int(x) for x in (dd or {}).get("into", []) if str(x).isdigit()
         ]
-        raw_desc = (cd or {}).get("description") or (dd or {}).get("description") or ""
-        desc_plain = strip_html(raw_desc)
+        raw_desc_zh = (cd or {}).get("description") or (dd or {}).get("description") or ""
+        raw_desc_en = (cd_en or {}).get("description") or (dd_en or {}).get("description") or raw_desc_zh
+        raw_desc_ko = (cd_ko or {}).get("description") or (dd_ko or {}).get("description") or raw_desc_en
+
+        desc_plain_zh, rich_zh = render_item_tooltip(
+            item_id=item_id,
+            raw_v1_desc=raw_desc_zh,
+            bin_item=bin_item if isinstance(bin_item, dict) else None,
+            stringtable=stringtable_zh,
+            lang="zh",
+        )
+        desc_plain_en, rich_en = render_item_tooltip(
+            item_id=item_id,
+            raw_v1_desc=raw_desc_en,
+            bin_item=bin_item if isinstance(bin_item, dict) else None,
+            stringtable=stringtable_en,
+            lang="en",
+        )
+        desc_plain_ko, rich_ko = render_item_tooltip(
+            item_id=item_id,
+            raw_v1_desc=raw_desc_ko,
+            bin_item=bin_item if isinstance(bin_item, dict) else None,
+            stringtable=stringtable_ko,
+            lang="ko",
+        )
+
         icon_path = str(
             (cd or {}).get("iconPath") or ((dd or {}).get("image") or {}).get("full") or ""
         )
         stats_obj = (dd or {}).get("stats") or {}
 
-        item_cat = classify_arena_item(item_id, name_zh, desc_plain, price_total)
+        item_cat = classify_arena_item(item_id, name_zh, desc_plain_zh, price_total)
         is_arena = item_cat in (
             "prismatic",
             "anvil",
@@ -532,6 +723,7 @@ def build_item_rows(
                 "item_id": item_id,
                 "name_zh": name_zh,
                 "name_en": name_en,
+                "name_ko": name_ko,
                 "item_category": item_cat,
                 "is_arena_item": is_arena,
                 "price_total": price_total,
@@ -541,7 +733,12 @@ def build_item_rows(
                 "from_items_json": json.dumps(from_items, ensure_ascii=False),
                 "to_items_json": json.dumps(to_items, ensure_ascii=False),
                 "stats_json": json.dumps(stats_obj, ensure_ascii=False),
-                "description_plain": desc_plain,
+                "description_plain": desc_plain_zh,
+                "desc_plain_en": desc_plain_en,
+                "desc_plain_ko": desc_plain_ko,
+                "rich_en": rich_en,
+                "rich_zh": rich_zh,
+                "rich_ko": rich_ko,
                 "icon_path": icon_path,
                 "source": source,
             }
@@ -555,13 +752,22 @@ def build_augment_rows(
     cd_cherry_en: list[dict[str, Any]] | None,
     cd_arena_zh: dict[str, Any] | None,
     cd_arena_en: dict[str, Any] | None,
+    *,
+    cd_cherry_ko: list[dict[str, Any]] | None = None,
+    cd_arena_ko: dict[str, Any] | None = None,
+    stringtable_en: dict[str, str] | None = None,
+    stringtable_zh: dict[str, str] | None = None,
+    stringtable_ko: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Merge CDragon cherry-augments (all 600+ IDs) with cdragon/arena (rich Arena descriptions)."""
+    """Merge CDragon cherry-augments (600+ IDs) with cdragon/arena (formula-resolved EN/ZH/KO)."""
     cherry_zh_map = {
         int(a["id"]): a for a in cd_cherry_zh if isinstance(a, dict) and "id" in a
     }
     cherry_en_map = {
         int(a["id"]): a for a in (cd_cherry_en or []) if isinstance(a, dict) and "id" in a
+    }
+    cherry_ko_map = {
+        int(a["id"]): a for a in (cd_cherry_ko or []) if isinstance(a, dict) and "id" in a
     }
     arena_zh_map = {
         int(a["id"]): a
@@ -573,25 +779,70 @@ def build_augment_rows(
         for a in ((cd_arena_en or {}).get("augments") or [])
         if isinstance(a, dict) and "id" in a
     }
+    arena_ko_map = {
+        int(a["id"]): a
+        for a in ((cd_arena_ko or {}).get("augments") or [])
+        if isinstance(a, dict) and "id" in a
+    }
 
     all_ids = sorted(set(cherry_zh_map) | set(arena_zh_map))
     rows: list[dict[str, Any]] = []
     for aug_id in all_ids:
         cz = cherry_zh_map.get(aug_id, {})
         ce = cherry_en_map.get(aug_id, {})
+        ck = cherry_ko_map.get(aug_id, {})
         az = arena_zh_map.get(aug_id, {})
         ae = arena_en_map.get(aug_id, {})
+        ak = arena_ko_map.get(aug_id, {})
 
         raw_rarity = cz.get("rarity") if cz.get("rarity") is not None else az.get("rarity")
         rarity = RARITY_CODE_MAP.get(raw_rarity, str(raw_rarity or "unknown"))
         rarity_zh = RARITY_ZH_MAP.get(rarity, rarity)
+        rarity_en = RARITY_EN_MAP.get(rarity, rarity)
+        rarity_ko = RARITY_KO_MAP.get(rarity, rarity)
 
         api_name = str(az.get("apiName") or cz.get("augmentNameId") or "")
         name_zh = str(az.get("name") or cz.get("nameTRA") or cz.get("simpleNameTRA") or "")
         name_en = str(ae.get("name") or ce.get("nameTRA") or api_name or name_zh)
-        desc_zh = strip_html(az.get("desc") or cz.get("summaryDescription") or "")
-        tooltip_zh = strip_html(az.get("tooltip") or "")
-        desc_en = strip_html(ae.get("desc") or ce.get("summaryDescription") or "")
+        name_ko = str(ak.get("name") or ck.get("nameTRA") or ck.get("simpleNameTRA") or name_en)
+
+        dv = az.get("dataValues") or ae.get("dataValues") or ak.get("dataValues") or {}
+        calcs = az.get("calculations") or ae.get("calculations") or ak.get("calculations") or {}
+
+        desc_zh, rich_zh = render_augment_tooltip(
+            desc=az.get("desc") or cz.get("summaryDescription") or "",
+            tooltip=az.get("tooltip") or "",
+            data_values=dv,
+            calculations=calcs,
+            stringtable=stringtable_zh,
+            lang="zh",
+        )
+        desc_en, rich_en = render_augment_tooltip(
+            desc=ae.get("desc") or ce.get("summaryDescription") or "",
+            tooltip=ae.get("tooltip") or "",
+            data_values=dv,
+            calculations=calcs,
+            stringtable=stringtable_en,
+            lang="en",
+        )
+        desc_ko, rich_ko = render_augment_tooltip(
+            desc=ak.get("desc") or ck.get("summaryDescription") or "",
+            tooltip=ak.get("tooltip") or "",
+            data_values=dv,
+            calculations=calcs,
+            stringtable=stringtable_ko,
+            lang="ko",
+        )
+
+        # Fallback if a non-Arena augment has only summary text without Arena payload
+        if not desc_en and desc_zh:
+            desc_en, rich_en = desc_zh, rich_zh
+        if not desc_ko and desc_en:
+            desc_ko, rich_ko = desc_en, rich_en
+
+        tooltip_zh = markup_to_plain_text(az.get("tooltip") or "") or desc_zh
+        if not rich_zh and desc_zh:
+            rich_zh = riot_markup_to_rich_html(desc_zh)
 
         rows.append(
             {
@@ -600,8 +851,11 @@ def build_augment_rows(
                 "api_name": api_name,
                 "name_zh": name_zh,
                 "name_en": name_en,
+                "name_ko": name_ko,
                 "rarity": rarity,
                 "rarity_zh": rarity_zh,
+                "rarity_en": rarity_en,
+                "rarity_ko": rarity_ko,
                 "in_arena_core": aug_id in arena_zh_map,
                 "display_tags_json": json.dumps(
                     cz.get("augmentDisplayTags", []), ensure_ascii=False
@@ -609,7 +863,11 @@ def build_augment_rows(
                 "desc_zh": desc_zh,
                 "tooltip_zh": tooltip_zh,
                 "desc_en": desc_en,
-                "data_values_json": json.dumps(az.get("dataValues", {}), ensure_ascii=False),
+                "desc_ko": desc_ko,
+                "rich_en": rich_en,
+                "rich_zh": rich_zh,
+                "rich_ko": rich_ko,
+                "data_values_json": json.dumps(dv, ensure_ascii=False),
                 "icon_small": str(
                     az.get("iconSmall") or cz.get("augmentSmallIconPath") or ""
                 ),

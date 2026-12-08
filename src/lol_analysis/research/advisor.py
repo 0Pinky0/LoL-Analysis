@@ -13,6 +13,7 @@ Backed directly by the validated Phase 1 + Phase 2A empirical engine:
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from itertools import combinations
 from typing import TYPE_CHECKING, Any
@@ -327,6 +328,159 @@ TACTICAL_AXIS_GROUPS: dict[str, list[str]] = {
         "sq_playstyle_util_sum",
     ],
 }
+
+ARCHETYPE_PAIR_AXIS_ZH = "原型两两互补协同"
+
+TACTICAL_AXIS_I18N: dict[str, dict[str, str]] = {
+    "前排-后排射程纵深": {
+        "key": "range_depth",
+        "en": "Front-to-Back Range Depth",
+        "zh": "前排-后排射程纵深",
+        "ko": "전후방 사거리 깊이",
+    },
+    "普攻与技能输出分化": {
+        "key": "style_split",
+        "en": "Auto-Attack vs Spell Split",
+        "zh": "普攻与技能输出分化",
+        "ko": "평타/스킬 딜 분화",
+    },
+    "物法真伤混伤均衡": {
+        "key": "damage_mix",
+        "en": "AD / AP / True Damage Mix",
+        "zh": "物法真伤混伤均衡",
+        "ko": "물리/마법/고정피해 균형",
+    },
+    "单奶盾保排 / 避双软辅": {
+        "key": "enchanter_balance",
+        "en": "Single Enchanter / Anti-Double-Support",
+        "zh": "单奶盾保排 / 避双软辅",
+        "ko": "단일 유틸 / 더블 서폿 회피",
+    },
+    "救队友与保命机制": {
+        "key": "ally_save",
+        "en": "Ally Save & Survival Tools",
+        "zh": "救队友与保命机制",
+        "ko": "아군 세이브 & 생존기",
+    },
+    "抗集火前排支撑": {
+        "key": "frontline",
+        "en": "Frontline Tanking Endurance",
+        "zh": "抗集火前排支撑",
+        "ko": "전방 탱킹 유지력",
+    },
+    "控场开团与机动性": {
+        "key": "cc_mobility",
+        "en": "Hard CC Engage & Mobility",
+        "zh": "控场开团与机动性",
+        "ko": "CC 이니시 & 기동성",
+    },
+    "AOE 消耗与收割压迫": {
+        "key": "aoe_execute",
+        "en": "AoE Poke & Execute Pressure",
+        "zh": "AOE 消耗与收割压迫",
+        "ko": "광역 포킹 & 마무리 압박",
+    },
+    ARCHETYPE_PAIR_AXIS_ZH: {
+        "key": "archetype_pair",
+        "en": "8×8 Realized Archetype Pair Synergy",
+        "zh": ARCHETYPE_PAIR_AXIS_ZH,
+        "ko": "8×8 실증 아키타입 페어 시너지",
+    },
+}
+
+BEHAVIOR_FEATURE_LABELS_I18N: dict[str, dict[str, str]] = {
+    "物理伤害占比": {"en": "Physical Dmg Share", "zh": "物理伤害占比", "ko": "물리 피해 비중"},
+    "魔法伤害占比": {"en": "Magic Dmg Share", "zh": "魔法伤害占比", "ko": "마법 피해 비중"},
+    "真实伤害占比": {"en": "True Dmg Share", "zh": "真实伤害占比", "ko": "고정 피해 비중"},
+    "队内输出占比": {"en": "Team Dmg Share", "zh": "队内输出占比", "ko": "팀 내 피해 비중"},
+    "队内承伤占比": {"en": "Team Tank Share", "zh": "队内承伤占比", "ko": "팀 내 탱킹 비중"},
+    "分均控制时长": {"en": "CC / Min", "zh": "分均控制时长", "ko": "분당 CC 시간"},
+    "队友奶盾承伤比": {"en": "Ally Heal/Shield", "zh": "队友奶盾承伤比", "ko": "아군 회복/보호막"},
+    "减伤抗性效率": {"en": "Dmg Mitigation", "zh": "减伤抗性效率", "ko": "피해 감소 효율"},
+    "自我续航效率": {"en": "Self-Sustain", "zh": "自我续航效率", "ko": "자가 회복 효율"},
+    "击杀收割倾向": {"en": "Kill Finisher Rate", "zh": "击杀收割倾向", "ko": "킬 마무리 성향"},
+    "技能施放频次": {"en": "Ability Cast Rate", "zh": "技能施放频次", "ko": "스킬 시전 빈도"},
+    "基础攻击射程": {"en": "Attack Range", "zh": "基础攻击射程", "ko": "기본 사거리"},
+    "分均伤害": {"en": "DPM", "zh": "分均伤害", "ko": "분당 피해량"},
+    "承伤占比": {"en": "Tank Share", "zh": "承伤占比", "ko": "탱킹 비중"},
+}
+
+ARCHETYPE_LABELS_I18N: dict[str, dict[str, str]] = {
+    "抗性承伤前排": {"en": "Heavy Resist Tank", "zh": "抗性承伤前排", "ko": "탱킹 전방 탱커"},
+    "远程物理核心": {"en": "AD Carry Core", "zh": "远程物理核心", "ko": "원거리 AD 핵심 딜러"},
+    "远程法系/功能控场": {"en": "AP Control / Utility Mage", "zh": "远程法系/功能控场", "ko": "원거리 AP/CC 메이지"},
+    "法坦/抗性前排": {"en": "AP Bruiser / Tank", "zh": "法坦/抗性前排", "ko": "AP 브루저/탱커"},
+    "团队奶盾软辅": {"en": "Enchanter Support", "zh": "团队奶盾软辅", "ko": "강화형 서포터"},
+    "近战物理冲阵战士": {"en": "AD Diver / Fighter", "zh": "近战物理冲阵战士", "ko": "근접 AD 돌진 전사"},
+    "远程物理射手": {"en": "AD Marksman / Poke", "zh": "远程物理射手", "ko": "원거리 AD 사수"},
+    "保排护卫坦克": {"en": "Warden Peel Tank", "zh": "保排护卫坦克", "ko": "수호/보호 탱커"},
+    "功能增益辅助": {"en": "Utility Support", "zh": "功能增益辅助", "ko": "유틸리티 서포터"},
+    "强控开团主坦": {"en": "Hard-CC Engage Tank", "zh": "强控开团主坦", "ko": "강력 CC 이니시 탱커"},
+    "续航吸血重装": {"en": "Sustain Drain Juggernaut", "zh": "续航吸血重装", "ko": "흡혈 유지력 전사"},
+    "远程法系炮台/爆发": {"en": "AP Burst / Artillery Mage", "zh": "远程法系炮台/爆发", "ko": "원거리 AP 폭딜/포킹 메이지"},
+    "近战真伤单挑手": {"en": "Melee True-Dmg Duelist", "zh": "近战真伤单挑手", "ko": "근접 고정피해 결투가"},
+    "近战法系刺客/战士": {"en": "Melee AP Assassin / Fighter", "zh": "近战法系刺客/战士", "ko": "근접 AP 암살자/전사"},
+    "近战物理收割核心": {"en": "Melee AD Carry / Finisher", "zh": "近战物理收割核心", "ko": "근접 AD 마무리 핵심"},
+    "护盾治疗保排软辅": {"en": "Enchanter Support", "zh": "护盾治疗保排软辅", "ko": "강화형 서포터"},
+    "远程物理持续射核": {"en": "AD Marksman", "zh": "远程物理持续射核", "ko": "원거리 AD 캐리"},
+    "远程法系爆发/消耗": {"en": "AP Burst / Poke Mage", "zh": "远程法系爆发/消耗", "ko": "원거리 AP 메이지"},
+    "游走消耗/混伤刺客": {"en": "Hybrid Assassin / Skirmisher", "zh": "游走消耗/混伤刺客", "ko": "혼합 암살자/교전형"},
+    "物法混伤功能辅助": {"en": "Utility Hybrid", "zh": "物法混伤功能辅助", "ko": "유틸 하이브리드"},
+    "重装坦控前排": {"en": "Heavy Vanguard Tank", "zh": "重装坦控前排", "ko": "중장갑 탱커"},
+    "肉控坦克前排": {"en": "CC Vanguard Tank", "zh": "肉控坦克前排", "ko": "CC 탱커"},
+    "高机动刺客/收割": {"en": "Assassin / Finisher", "zh": "高机动刺客/收割", "ko": "암살자/마무리"},
+    "全能战士/重装斗士": {"en": "Juggernaut / Bruiser", "zh": "全能战士/重装斗士", "ko": "돌격형 전사"},
+    "未分类": {"en": "Unclassified", "zh": "未分类", "ko": "미분류"},
+}
+
+_ARCH_SUFFIX_RE = re.compile(r"^(.+?)\s*(#\d+)$")
+
+
+def _norm_lang(lang: str | None, default: str = "zh") -> str:
+    if lang in ("en", "zh", "ko"):
+        return lang
+    return default
+
+
+def localize_axis_name(raw_axis: str, lang: str = "zh") -> str:
+    lcode = _norm_lang(lang)
+    entry = TACTICAL_AXIS_I18N.get(raw_axis)
+    if entry:
+        return entry.get(lcode, raw_axis)
+    return raw_axis
+
+
+def axis_canonical_key(raw_axis: str) -> str:
+    entry = TACTICAL_AXIS_I18N.get(raw_axis)
+    if entry:
+        return entry["key"]
+    for info in TACTICAL_AXIS_I18N.values():
+        if raw_axis in (info["en"], info["zh"], info["ko"], info["key"]):
+            return info["key"]
+    return raw_axis
+
+
+def localize_archetype_name(raw_name: str, lang: str = "zh") -> str:
+    if not raw_name:
+        return ""
+    lcode = _norm_lang(lang)
+    text = str(raw_name).strip()
+    if text in ARCHETYPE_LABELS_I18N:
+        return ARCHETYPE_LABELS_I18N[text].get(lcode, text)
+    if " + " in text:
+        return " + ".join(localize_archetype_name(p.strip(), lcode) for p in text.split(" + "))
+    m = _ARCH_SUFFIX_RE.match(text)
+    if m:
+        base, suffix = m.group(1).strip(), m.group(2)
+        return f"{localize_archetype_name(base, lcode)} {suffix}"
+    if " · " in text:
+        return " · ".join(
+            BEHAVIOR_FEATURE_LABELS_I18N.get(p.strip(), {}).get(lcode, p.strip())
+            for p in text.split(" · ")
+        )
+    if text in BEHAVIOR_FEATURE_LABELS_I18N:
+        return BEHAVIOR_FEATURE_LABELS_I18N[text].get(lcode, text)
+    return text
 
 
 @dataclass
@@ -829,26 +983,78 @@ class ArenaSquadAdvisor:
         model_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         return cls(payload)
 
-    def resolve_champion(self, query: str | int) -> int:
-        """Resolve champion ID, Chinese name/title (`腕豪`/`瑟提`), English name (`Sett`), or key."""
+    def enrich_champion_i18n(self, i18n_map: dict[int, dict[str, Any]]) -> None:
+        """Inject localized EN/KO/ZH champion names and titles for runtime formatting & resolution."""
+        for cid, info in i18n_map.items():
+            c = self.champions.get(cid)
+            if c is None:
+                continue
+            if info.get("name_en"):
+                c["name_en"] = str(info["name_en"])
+            if info.get("title_en"):
+                c["title_en"] = str(info["title_en"])
+            if info.get("name_ko"):
+                c["name_ko"] = str(info["name_ko"])
+            if info.get("title_ko"):
+                c["title_ko"] = str(info["title_ko"])
+            if info.get("name_zh") and not c.get("name_zh"):
+                c["name_zh"] = str(info["name_zh"])
+            if info.get("title_zh") and not c.get("title_zh"):
+                c["title_zh"] = str(info["title_zh"])
+
+    def _champ_name(self, cid: int, lang: str = "zh") -> str:
+        lcode = _norm_lang(lang)
+        c = self.champions.get(cid, {})
+        if lcode == "en":
+            return str(c.get("name_en") or c.get("champion_key") or c.get("name_zh") or cid)
+        if lcode == "ko":
+            return str(
+                c.get("name_ko") or c.get("name_en") or c.get("champion_key") or c.get("name_zh") or cid
+            )
+        return str(c.get("name_zh") or c.get("name_en") or cid)
+
+    def resolve_champion(self, query: str | int, *, lang: str = "zh") -> int:
+        """Resolve champion ID, Chinese name/title, English name/title, Korean name/title, or key."""
+        lcode = _norm_lang(lang)
         if isinstance(query, int):
             if query in self.champions:
                 return query
-            raise ValueError(f"Unknown champion_id: {query}")
+            if lcode == "en":
+                raise ValueError(f"Unknown champion_id: {query}")
+            if lcode == "ko":
+                raise ValueError(f"알 수 없는 챔피언 ID: {query}")
+            raise ValueError(f"未知的英雄 ID: {query}")
 
         q = str(query).strip()
         if not q:
-            raise ValueError("Empty champion query.")
+            if lcode == "en":
+                raise ValueError("Empty champion query.")
+            if lcode == "ko":
+                raise ValueError("챔피언 검색어가 비어 있습니다.")
+            raise ValueError("英雄查询不能为空。")
         if q.isdigit():
             cid = int(q)
             if cid in self.champions:
                 return cid
-            raise ValueError(f"Unknown champion_id: {cid}")
+            if lcode == "en":
+                raise ValueError(f"Unknown champion_id: {cid}")
+            if lcode == "ko":
+                raise ValueError(f"알 수 없는 챔피언 ID: {cid}")
+            raise ValueError(f"未知的英雄 ID: {cid}")
 
         ql = q.lower().replace(" ", "").replace("'", "")
-        # 1. Exact match on name_zh, title_zh, name_en, champion_key
+        lookup_fields = (
+            "name_zh",
+            "title_zh",
+            "name_en",
+            "title_en",
+            "name_ko",
+            "title_ko",
+            "champion_key",
+        )
+        # 1. Exact match on all localized names, titles, and champion key
         for cid, c in self.champions.items():
-            for field_name in ("name_zh", "title_zh", "name_en", "champion_key"):
+            for field_name in lookup_fields:
                 val = str(c.get(field_name, "")).strip().lower().replace(" ", "").replace("'", "")
                 if val and val == ql:
                     return cid
@@ -856,21 +1062,44 @@ class ArenaSquadAdvisor:
         # 2. Substring match
         matches: list[int] = []
         for cid, c in self.champions.items():
-            hay = " ".join(
-                str(c.get(f, "")) for f in ("name_zh", "title_zh", "name_en", "champion_key")
-            ).lower().replace(" ", "").replace("'", "")
+            hay = (
+                " ".join(str(c.get(f, "")) for f in lookup_fields)
+                .lower()
+                .replace(" ", "")
+                .replace("'", "")
+            )
             if ql in hay:
                 matches.append(cid)
 
         if len(matches) == 1:
             return matches[0]
         if len(matches) > 1:
+            if lcode == "en":
+                names = ", ".join(self._champ_name(m, "en") for m in matches[:6])
+                raise ValueError(
+                    f"Champion query '{query}' matched multiple candidates; please be more specific: {names}"
+                )
+            if lcode == "ko":
+                names = ", ".join(self._champ_name(m, "ko") for m in matches[:6])
+                raise ValueError(
+                    f"챔피언 '{query}'에 일치하는 후보가 여러 명입니다. 더 정확히 입력해 주세요: {names}"
+                )
             names = ", ".join(
                 f"{self.champions[m]['name_zh']}({self.champions[m]['title_zh']}/{self.champions[m]['name_en']})"
                 for m in matches[:6]
             )
             raise ValueError(f"英雄名 '{query}' 匹配到多个候选，请更精确指定：{names}")
-        raise ValueError(f"未找到英雄 '{query}'（支持中文称号/本名如 腕豪/瑟提、英文名 Sett 或英雄 ID）。")
+        if lcode == "en":
+            raise ValueError(
+                f"Champion '{query}' not found (supports English, Chinese, Korean names, or champion ID)."
+            )
+        if lcode == "ko":
+            raise ValueError(
+                f"챔피언 '{query}'을(를) 찾을 수 없습니다 (한국어/영어/중국어 이름 또는 챔피언 ID 지원)."
+            )
+        raise ValueError(
+            f"未找到英雄 '{query}'（支持中文称号/本名如 腕豪/瑟提、英文名 Sett、韩文名或英雄 ID）。"
+        )
 
     def _score_squads_batch(
         self, squad_list: list[list[int]]
@@ -892,29 +1121,33 @@ class ArenaSquadAdvisor:
         syn_p = x_syn_s @ self.syn_coef_p + self.syn_int_p
         return m0_w, m0_p, syn_w, syn_p, x_syn_s, x_mech
 
-    def _collect_pair_evidence(self, cids: list[int]) -> list[dict[str, Any]]:
+    def _collect_pair_evidence(self, cids: list[int], *, lang: str = "zh") -> list[dict[str, Any]]:
+        lcode = _norm_lang(lang)
         out: list[dict[str, Any]] = []
         for a, b in combinations(sorted(cids), 2):
             ev = self.eb_pair_evidence.get(f"{a}_{b}")
             if ev:
                 out.append(
                     {
-                        "pair": f"{self.champions[a]['name_zh']} + {self.champions[b]['name_zh']}",
+                        "pair": f"{self._champ_name(a, lcode)} + {self._champ_name(b, lcode)}",
                         **ev,
                     }
                 )
         return out
 
-    def _axis_breakdown_from_row(self, x_syn_std_row: np.ndarray) -> tuple[dict[str, float], float, float]:
+    def _axis_breakdown_from_row(
+        self, x_syn_std_row: np.ndarray, *, lang: str = "zh"
+    ) -> tuple[dict[str, float], float, float]:
+        lcode = _norm_lang(lang)
         contrib_vec = x_syn_std_row * self.syn_coef_w
         axes: dict[str, float] = {}
         mech_total = 0.0
         for axis_name, idxs in self._axis_indices.items():
             val = float(contrib_vec[idxs].sum())
-            axes[axis_name] = round(val, 4)
+            axes[localize_axis_name(axis_name, lcode)] = round(val, 4)
             mech_total += val
         arch_total = float(contrib_vec[self.n_mech :].sum())
-        axes["原型两两互补协同"] = round(arch_total, 4)
+        axes[localize_axis_name(ARCHETYPE_PAIR_AXIS_ZH, lcode)] = round(arch_total, 4)
         return axes, mech_total, arch_total
 
     def _build_strengths_and_warnings(
@@ -922,14 +1155,20 @@ class ArenaSquadAdvisor:
         cids: list[int],
         x_mech_row: np.ndarray,
         axes: dict[str, float],
+        *,
+        lang: str = "zh",
     ) -> tuple[list[str], list[str]]:
+        lcode = _norm_lang(lang)
         strengths: list[str] = []
         warnings: list[str] = []
 
         # Positive axis highlights
         for axis, val in sorted(axes.items(), key=lambda kv: kv[1], reverse=True):
             if val >= 0.004:
-                strengths.append(f"{axis}（{val * 100:+.2f}%）")
+                if lcode == "zh":
+                    strengths.append(f"{axis}（{val * 100:+.2f}%）")
+                else:
+                    strengths.append(f"{axis} ({val * 100:+.2f}%)")
             if len(strengths) >= 3:
                 break
 
@@ -937,53 +1176,111 @@ class ArenaSquadAdvisor:
         mhs_second = float(x_mech_row[self.mech_idx["sq_tel_mate_hs_second"]])
         double_hs = float(x_mech_row[self.mech_idx["sq_double_ally_hs"]])
         if mhs_second >= 0.25 or double_hs >= 1.0:
-            warnings.append("双软辅/多奶盾冗余风险（3×6 实证头号负协同陷阱）")
+            if lcode == "en":
+                warnings.append(
+                    "Double enchanter / redundant heal-shield risk (#1 negative synergy trap in 3×6)"
+                )
+            elif lcode == "ko":
+                warnings.append(
+                    "더블 유틸/중복 회복·보호막 위험 (3×6 실증 최대 역상성 함정)"
+                )
+            else:
+                warnings.append("双软辅/多奶盾冗余风险（3×6 实证头号负协同陷阱）")
 
         rng_spread = float(x_mech_row[self.mech_idx["sq_range_spread"]])
         rng_min = float(x_mech_row[self.mech_idx["sq_range_min"]])
         rng_max = float(x_mech_row[self.mech_idx["sq_range_max"]])
         if rng_min >= 0.65:
-            warnings.append("三远程脆皮阵型（缺乏近战前排承伤与射程纵深）")
+            if lcode == "en":
+                warnings.append(
+                    "Triple ranged squishy comp (lacks melee frontline and front-to-back depth)"
+                )
+            elif lcode == "ko":
+                warnings.append("3원거리 물몸 조합 (근접 전방 탱킹 및 사거리 깊이 부족)")
+            else:
+                warnings.append("三远程脆皮阵型（缺乏近战前排承伤与射程纵深）")
         elif rng_max <= 0.35 and rng_spread < 0.15:
-            warnings.append("三近战无远程压制（射程跨度不足，易被风筝）")
+            if lcode == "en":
+                warnings.append(
+                    "Triple melee with no ranged pressure (low range spread, vulnerable to kiting)"
+                )
+            elif lcode == "ko":
+                warnings.append("3근접 원거리 견제 부재 (사거리 폭 부족으로 카이팅 취약)")
+            else:
+                warnings.append("三近战无远程压制（射程跨度不足，易被风筝）")
 
         dmg_ent = float(x_mech_row[self.mech_idx["sq_dmg_type_entropy"]])
         if dmg_ent < 0.52:
             phys = float(x_mech_row[self.mech_idx["sq_phys_mean"]])
-            dom = "纯物理" if phys >= 0.65 else "纯魔法"
-            warnings.append(f"伤害结构偏向{dom}（混伤熵仅 {dmg_ent:.2f}，易被对手单抗针对）")
+            if lcode == "en":
+                dom = "heavy AD" if phys >= 0.65 else "heavy AP"
+                warnings.append(
+                    f"Skewed damage profile ({dom}; mix entropy {dmg_ent:.2f}, vulnerable to single-resist stacking)"
+                )
+            elif lcode == "ko":
+                dom = "물리 편중" if phys >= 0.65 else "마법 편중"
+                warnings.append(
+                    f"피해 유형 {dom} (혼합 엔트로피 {dmg_ent:.2f}, 단일 방어/마저 아이템에 취약)"
+                )
+            else:
+                dom = "纯物理" if phys >= 0.65 else "纯魔法"
+                warnings.append(f"伤害结构偏向{dom}（混伤熵仅 {dmg_ent:.2f}，易被对手单抗针对）")
 
         # Archetype pair negative check
         aids = [int(self.champions[c]["top1_archetype_id"]) for c in cids]
         for a, b in combinations(sorted(aids), 2):
             ap = self.arch_pair_excess.get(f"{a}_{b}")
             if ap and float(ap["eb_excess_win"]) <= -0.018 and float(ap["z_score_excess_win"]) <= -2.0:
-                msg = (
-                    f"原型冲突：{ap['archetype_1_name']} + {ap['archetype_2_name']} "
-                    f"（历史超额 {ap['eb_excess_win'] * 100:+.1f}%）"
-                )
+                a1 = localize_archetype_name(str(ap["archetype_1_name"]), lcode)
+                a2 = localize_archetype_name(str(ap["archetype_2_name"]), lcode)
+                if lcode == "en":
+                    msg = (
+                        f"Archetype clash: {a1} + {a2} "
+                        f"(historical excess {ap['eb_excess_win'] * 100:+.1f}%)"
+                    )
+                elif lcode == "ko":
+                    msg = (
+                        f"아키타입 충돌: {a1} + {a2} "
+                        f"(실전 초과 {ap['eb_excess_win'] * 100:+.1f}%)"
+                    )
+                else:
+                    msg = (
+                        f"原型冲突：{a1} + {a2} "
+                        f"（历史超额 {ap['eb_excess_win'] * 100:+.1f}%）"
+                    )
                 if msg not in warnings:
                     warnings.append(msg)
 
         # Negative axis fallback
         for axis, val in sorted(axes.items(), key=lambda kv: kv[1]):
             if val <= -0.005 and len(warnings) < 3:
-                warnings.append(f"{axis}偏弱（{val * 100:+.2f}%）")
+                if lcode == "en":
+                    warnings.append(f"Weak {axis} ({val * 100:+.2f}%)")
+                elif lcode == "ko":
+                    warnings.append(f"{axis} 취약 ({val * 100:+.2f}%)")
+                else:
+                    warnings.append(f"{axis}偏弱（{val * 100:+.2f}%）")
         return strengths, warnings
 
-    def evaluate_squad(self, champ_ids: list[int]) -> SquadEvaluation:
+    def evaluate_squad(self, champ_ids: list[int], *, lang: str = "zh") -> SquadEvaluation:
         """Full 3-man squad diagnostic evaluation with exact tactical axis breakdown."""
+        lcode = _norm_lang(lang)
         if len(champ_ids) != 3 or len(set(champ_ids)) != 3:
-            raise ValueError("evaluate_squad requires exactly 3 distinct champion IDs.")
-
+            if lcode == "en":
+                raise ValueError("evaluate_squad requires exactly 3 distinct champion IDs.")
+            if lcode == "ko":
+                raise ValueError("3인 스쿼드 진단은 서로 다른 챔피언 3명이 필요합니다.")
+            raise ValueError("3 人阵容诊断需要提供恰好 3 名互不相同的英雄。")
         m0_w, m0_p, syn_w, syn_p, x_syn_s, x_mech = self._score_squads_batch([champ_ids])
         mw, mp = float(m0_w[0]), float(m0_p[0])
         sw, sp = float(syn_w[0]), float(syn_p[0])
         pred_w = float(np.clip(mw + sw, 0.05, 0.95))
         pred_p = float(np.clip(mp + sp, 1.0, 6.0))
 
-        axes, mech_tot, arch_tot = self._axis_breakdown_from_row(x_syn_s[0])
-        strengths, warnings = self._build_strengths_and_warnings(champ_ids, x_mech[0], axes)
+        axes, mech_tot, arch_tot = self._axis_breakdown_from_row(x_syn_s[0], lang=lcode)
+        strengths, warnings = self._build_strengths_and_warnings(
+            champ_ids, x_mech[0], axes, lang=lcode
+        )
 
         return SquadEvaluation(
             champion_ids=list(champ_ids),
@@ -1001,11 +1298,12 @@ class ArenaSquadAdvisor:
             axis_contributions_win=axes,
             strengths=strengths,
             warnings=warnings,
-            pair_evidence=self._collect_pair_evidence(champ_ids),
+            pair_evidence=self._collect_pair_evidence(champ_ids, lang=lcode),
         )
 
-    def _diagnose_two_man_core(self, picked: list[int]) -> list[str]:
+    def _diagnose_two_man_core(self, picked: list[int], *, lang: str = "zh") -> list[str]:
         """Explain what tactical gaps a 2-man core has so players understand why #3 is recommended."""
+        lcode = _norm_lang(lang)
         s_mat = np.vstack([self.static_lookup[c] for c in picked])
         t_mat = np.vstack([self.tel_lookup[c] for c in picked])
         s_idx = {n: i for i, n in enumerate(_STATIC_MECHANIC_FEATURES)}
@@ -1014,30 +1312,111 @@ class ArenaSquadAdvisor:
         notes: list[str] = []
         ranges = s_mat[:, s_idx["attack_range_norm"]]
         if float(ranges.min()) >= 0.65:
-            notes.append("当前 2 人均为远程：第 3 人强烈优先补近战前排/冲阵战士以拉开射程纵深")
+            if lcode == "en":
+                notes.append(
+                    "Both picks are ranged: strongly prioritize a melee frontline/bruiser for Slot #3 to establish range depth"
+                )
+            elif lcode == "ko":
+                notes.append(
+                    "현재 2명 모두 원거리: 3픽은 전후방 사거리 깊이를 위해 근접 전방 탱커/브루저를 강력 권장합니다"
+                )
+            else:
+                notes.append("当前 2 人均为远程：第 3 人强烈优先补近战前排/冲阵战士以拉开射程纵深")
         elif float(ranges.max()) <= 0.35:
-            notes.append("当前 2 人均为近战：第 3 人优先补远程核心或远程奶盾软辅以拉开纵深")
+            if lcode == "en":
+                notes.append(
+                    "Both picks are melee: prioritize a ranged carry or ranged enchanter for Slot #3 to add range depth"
+                )
+            elif lcode == "ko":
+                notes.append(
+                    "현재 2명 모두 근접: 3픽은 사거리 확보를 위해 원거리 딜러 또는 원거리 강화형 서포터를 우선 고려하세요"
+                )
+            else:
+                notes.append("当前 2 人均为近战：第 3 人优先补远程核心或远程奶盾软辅以拉开纵深")
         else:
-            notes.append("当前 2 人已具备前排+后排射程纵深，第 3 人可灵活补足保排或混伤核")
+            if lcode == "en":
+                notes.append(
+                    "Good front-to-back range depth already established; Slot #3 can flexibly add peel/enchanter or mixed damage"
+                )
+            elif lcode == "ko":
+                notes.append(
+                    "이미 전방·후방 사거리 깊이를 갖췄습니다. 3픽은 유틸 보호 또는 혼합 딜러로 유연하게 보완할 수 있습니다"
+                )
+            else:
+                notes.append("当前 2 人已具备前排+后排射程纵深，第 3 人可灵活补足保排或混伤核")
 
         mhs = t_mat[:, t_idx["tel_mate_hs_ratio"]]
         if float(mhs.max()) >= 0.35:
-            notes.append("当前已有 1 名高奶盾/软辅位：第 3 人务必规避第二名软辅（避免双软辅负协同）")
+            if lcode == "en":
+                notes.append(
+                    "Already have 1 high heal/shield enchanter: avoid picking a second enchanter (strong double-enchanter penalty)"
+                )
+            elif lcode == "ko":
+                notes.append(
+                    "이미 높은 회복/보호막 유틸 서포터 1명이 있습니다: 3픽에서 두 번째 유틸 서포터는 반드시 피하세요 (더블 유틸 역상성)"
+                )
+            else:
+                notes.append("当前已有 1 名高奶盾/软辅位：第 3 人务必规避第二名软辅（避免双软辅负协同）")
         else:
-            notes.append("当前尚无专职奶盾保排位：第 3 人补恰好 1 名团队奶盾软辅或救队友保排收益显著")
+            if lcode == "en":
+                notes.append(
+                    "No dedicated heal/shield support yet: adding exactly 1 team enchanter or ally-save champion yields strong synergy"
+                )
+            elif lcode == "ko":
+                notes.append(
+                    "전담 회복/보호막 서포터가 없습니다: 3픽에 팀 유틸 서포터나 아군 세이브 챔피언 1명을 추가하면 시너지가 크게 상승합니다"
+                )
+            else:
+                notes.append("当前尚无专职奶盾保排位：第 3 人补恰好 1 名团队奶盾软辅或救队友保排收益显著")
 
         phys = float(t_mat[:, t_idx["tel_phys_ratio"]].mean())
         magic = float(t_mat[:, t_idx["tel_magic_ratio"]].mean())
         if phys >= 0.68:
-            notes.append("当前物理伤害占比偏高（>68%）：建议第 3 人补足魔法/混合输出")
+            if lcode == "en":
+                notes.append(
+                    "Heavy physical damage bias (>68%): recommend adding magic or hybrid damage in Slot #3"
+                )
+            elif lcode == "ko":
+                notes.append(
+                    "물리 피해 비중이 높습니다 (>68%): 3픽으로 마법 또는 혼합 피해 딜러 보완을 권장합니다"
+                )
+            else:
+                notes.append("当前物理伤害占比偏高（>68%）：建议第 3 人补足魔法/混合输出")
         elif magic >= 0.68:
-            notes.append("当前魔法伤害占比偏高（>68%）：建议第 3 人补足物理/普攻输出核心")
+            if lcode == "en":
+                notes.append(
+                    "Heavy magic damage bias (>68%): recommend adding a physical/auto-attack carry in Slot #3"
+                )
+            elif lcode == "ko":
+                notes.append(
+                    "마법 피해 비중이 높습니다 (>68%): 3픽으로 물리/평타 기반 핵심 딜러 보완을 권장합니다"
+                )
+            else:
+                notes.append("当前魔法伤害占比偏高（>68%）：建议第 3 人补足物理/普攻输出核心")
 
         style = s_mat[:, s_idx["style_spell_ratio"]]
         if float(style.min()) >= 0.70:
-            notes.append("当前偏纯技能爆发型：补 1 名普攻持续输出核（ADC/攻速战士）可显著提升输出结构分化")
+            if lcode == "en":
+                notes.append(
+                    "Spell-burst heavy core: adding 1 sustained auto-attack carry (ADC / attack-speed fighter) improves output split"
+                )
+            elif lcode == "ko":
+                notes.append(
+                    "스킬 폭딜 편중 조합: 지속 평타 딜러(원딜/공속 전사) 1명을 보강하면 딜 구조 분화 효과가 큽니다"
+                )
+            else:
+                notes.append("当前偏纯技能爆发型：补 1 名普攻持续输出核（ADC/攻速战士）可显著提升输出结构分化")
         elif float(style.max()) <= 0.35:
-            notes.append("当前偏纯普攻型：补 1 名技能型法核或功能软辅可提升结构互补")
+            if lcode == "en":
+                notes.append(
+                    "Auto-attack heavy core: adding 1 spell-based mage or utility enchanter improves tactical complementarity"
+                )
+            elif lcode == "ko":
+                notes.append(
+                    "평타 딜 편중 조합: 스킬형 메이지나 유틸 서포터 1명을 추가하면 전술적 상호보완이 높아집니다"
+                )
+            else:
+                notes.append("当前偏纯普攻型：补 1 名技能型法核或功能软辅可提升结构互补")
 
         return notes
 
@@ -1046,10 +1425,20 @@ class ArenaSquadAdvisor:
             return True
         rf = role_filter.strip().lower()
         c = self.champions[cid]
-        hay = " ".join(
-            str(c.get(f, ""))
-            for f in ("top1_archetype", "top2_archetype", "official_class", "official_subclass", "attack_type")
-        ).lower()
+        t1 = str(c.get("top1_archetype", ""))
+        t2 = str(c.get("top2_archetype", ""))
+        parts = [
+            t1,
+            t2,
+            localize_archetype_name(t1, "en"),
+            localize_archetype_name(t1, "ko"),
+            localize_archetype_name(t2, "en"),
+            localize_archetype_name(t2, "ko"),
+            str(c.get("official_class", "")),
+            str(c.get("official_subclass", "")),
+            str(c.get("attack_type", "")),
+        ]
+        hay = " ".join(parts).lower()
         return rf in hay
 
     def recommend_third(
@@ -1061,11 +1450,16 @@ class ArenaSquadAdvisor:
         sort_by: str = "total",
         top_n: int = 15,
         bottom_n: int = 5,
+        lang: str = "zh",
     ) -> RecommendationResult:
         """Given 2 picked teammates, rank all remaining champions for slot #3 with exact reasons."""
+        lcode = _norm_lang(lang)
         if len(picked) != 2 or picked[0] == picked[1]:
-            raise ValueError("recommend_third requires exactly 2 distinct picked champion IDs.")
-
+            if lcode == "en":
+                raise ValueError("recommend_third requires exactly 2 distinct picked champion IDs.")
+            if lcode == "ko":
+                raise ValueError("3픽 추천은 서로 다른 챔피언 2명이 필요합니다.")
+            raise ValueError("补第 3 人推荐需要提供恰好 2 名互不相同的已选英雄。")
         excluded = set(picked) | set(exclude or [])
         candidates = [
             cid
@@ -1073,7 +1467,11 @@ class ArenaSquadAdvisor:
             if cid not in excluded and self._matches_role_filter(cid, role_filter)
         ]
         if not candidates:
-            raise ValueError("No eligible candidate champions left after applying filters/exclusions.")
+            if lcode == "en":
+                raise ValueError("No eligible candidate champions left after applying filters/exclusions.")
+            if lcode == "ko":
+                raise ValueError("필터/제외 조건을 적용한 결과 남은 후보 챔피언이 없습니다.")
+            raise ValueError("应用筛选或排除条件后没有符合条件的候选英雄。")
 
         squads = [[picked[0], picked[1], c] for c in candidates]
         m0_w, m0_p, syn_w, syn_p, x_syn_s, x_mech = self._score_squads_batch(squads)
@@ -1084,16 +1482,20 @@ class ArenaSquadAdvisor:
         # Compute average axis contributions across ALL candidates so we highlight why a candidate stands out
         all_contribs = x_syn_s * self.syn_coef_w[None, :]
         axis_means: dict[str, float] = {
-            axis: float(all_contribs[:, idxs].sum(axis=1).mean())
+            localize_axis_name(axis, lcode): float(all_contribs[:, idxs].sum(axis=1).mean())
             for axis, idxs in self._axis_indices.items()
         }
-        axis_means["原型两两互补协同"] = float(all_contribs[:, self.n_mech :].sum(axis=1).mean())
+        axis_means[localize_axis_name(ARCHETYPE_PAIR_AXIS_ZH, lcode)] = float(
+            all_contribs[:, self.n_mech :].sum(axis=1).mean()
+        )
 
         scored: list[CandidateRecommendation] = []
         for idx, cid in enumerate(candidates):
             c = self.champions[cid]
-            axes, _mt, _at = self._axis_breakdown_from_row(x_syn_s[idx])
-            _str, warns = self._build_strengths_and_warnings(squads[idx], x_mech[idx], axes)
+            axes, _mt, _at = self._axis_breakdown_from_row(x_syn_s[idx], lang=lcode)
+            _str, warns = self._build_strengths_and_warnings(
+                squads[idx], x_mech[idx], axes, lang=lcode
+            )
 
             # Marginal reasons: top axes where this candidate beats the average 3rd pick
             rel_axes = sorted(
@@ -1101,13 +1503,25 @@ class ArenaSquadAdvisor:
                 key=lambda x: x[1],
                 reverse=True,
             )
-            reasons = [
-                f"{axis}({abs_val * 100:+.2f}%)"
-                for axis, delta, abs_val in rel_axes[:3]
-                if delta > 0.0015 and abs_val > 0.0
-            ]
+            if lcode == "zh":
+                reasons = [
+                    f"{axis}({abs_val * 100:+.2f}%)"
+                    for axis, delta, abs_val in rel_axes[:3]
+                    if delta > 0.0015 and abs_val > 0.0
+                ]
+            else:
+                reasons = [
+                    f"{axis} ({abs_val * 100:+.2f}%)"
+                    for axis, delta, abs_val in rel_axes[:3]
+                    if delta > 0.0015 and abs_val > 0.0
+                ]
             if not reasons:
-                reasons = [f"综合单卡稳健（单卡 Top3 {c['eb_win_rate'] * 100:.1f}%）"]
+                if lcode == "en":
+                    reasons = [f"Solid solo baseline (Solo Top-3 {c['eb_win_rate'] * 100:.1f}%)"]
+                elif lcode == "ko":
+                    reasons = [f"안정적인 단독 체급 (단독 Top 3 {c['eb_win_rate'] * 100:.1f}%)"]
+                else:
+                    reasons = [f"综合单卡稳健（单卡 Top3 {c['eb_win_rate'] * 100:.1f}%）"]
 
             # Pair evidence specifically involving candidate `cid` with `picked[0]` or `picked[1]`
             p_ev: list[dict[str, Any]] = []
@@ -1117,7 +1531,7 @@ class ArenaSquadAdvisor:
                 if ev:
                     p_ev.append(
                         {
-                            "pair": f"{self.champions[p_cid]['name_zh']} + {c['name_zh']}",
+                            "pair": f"{self._champ_name(p_cid, lcode)} + {self._champ_name(cid, lcode)}",
                             **ev,
                         }
                     )
@@ -1153,7 +1567,7 @@ class ArenaSquadAdvisor:
             picked_ids=list(picked),
             picked_names_zh=[self.champions[p]["name_zh"] for p in picked],
             picked_archetypes=[self.champions[p]["top1_archetype"] for p in picked],
-            core_diagnosis=self._diagnose_two_man_core(picked),
+            core_diagnosis=self._diagnose_two_man_core(picked, lang=lcode),
             sort_by=sort_by,
             recommendations=ranked[:top_n],
             avoid_candidates=avoid,
@@ -1167,8 +1581,10 @@ class ArenaSquadAdvisor:
         role_filter: str | None = None,
         top_n: int = 12,
         n_blueprints: int = 6,
+        lang: str = "zh",
     ) -> SinglePickRecommendation:
         """Given 1 anchor champion, recommend top 2nd partners and complete 3-man blueprints."""
+        lcode = _norm_lang(lang)
         excluded = {picked_id} | set(exclude or [])
         c0 = self.champions[picked_id]
         a0 = int(c0["top1_archetype_id"])
@@ -1232,7 +1648,9 @@ class ArenaSquadAdvisor:
         seen_archetype_triplets: set[tuple[int, int, int]] = set()
         for prow in partner_rows[:18]:
             p2 = int(prow["champion_id"])
-            res3 = self.recommend_third([picked_id, p2], exclude=list(excluded), top_n=4, bottom_n=0)
+            res3 = self.recommend_third(
+                [picked_id, p2], exclude=list(excluded), top_n=4, bottom_n=0, lang=lcode
+            )
             for rec3 in res3.recommendations:
                 p3 = rec3.champion_id
                 t_key = tuple(
@@ -1290,16 +1708,20 @@ class ArenaSquadAdvisor:
         *,
         exclude: list[int] | None = None,
         top_n: int = 5,
+        lang: str = "zh",
     ) -> list[SwapSuggestion]:
         """Given a 3-man squad, find the highest-impact single-champion swaps."""
-        base = self.evaluate_squad(champ_ids)
+        lcode = _norm_lang(lang)
+        base = self.evaluate_squad(champ_ids, lang=lcode)
         suggestions: list[SwapSuggestion] = []
         base_exc = set(exclude or []) | set(champ_ids)
 
         for drop_idx in range(3):
             kept = [champ_ids[i] for i in range(3) if i != drop_idx]
             dropped = champ_ids[drop_idx]
-            res = self.recommend_third(kept, exclude=list(base_exc), top_n=3, bottom_n=0)
+            res = self.recommend_third(
+                kept, exclude=list(base_exc), top_n=3, bottom_n=0, lang=lcode
+            )
             for rec in res.recommendations:
                 dw = rec.predicted_win_rate - base.predicted_win_rate
                 dsyn = rec.excess_synergy_win - base.excess_synergy_win

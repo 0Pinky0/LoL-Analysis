@@ -31,7 +31,11 @@ from sklearn.model_selection import GroupKFold
 from sklearn.preprocessing import StandardScaler
 
 from lol_analysis.config import Settings
-from lol_analysis.research.advisor import ArenaSquadAdvisor
+from lol_analysis.research.advisor import (
+    ArenaSquadAdvisor,
+    _norm_lang,
+    localize_archetype_name,
+)
 from lol_analysis.research.clustering import run_soft_clustering_study
 from lol_analysis.research.features import ResearchDataset, load_research_dataset
 from lol_analysis.research.mechanics import (
@@ -44,6 +48,21 @@ from lol_analysis.research.mechanics import (
 )
 
 ANVIL_MODES = ("shardblade_confirmed", "anvil_attempt")
+
+ANVIL_TIER_I18N: dict[str, dict[str, str]] = {
+    "S-锻体天选": {"en": "S · Anvil Chosen", "zh": "S-锻体天选", "ko": "S · 모루 특화"},
+    "A-搏鸡利器": {"en": "A · Top-1 Gamble", "zh": "A-搏鸡利器", "ko": "A · 1등 승부수"},
+    "B-可玩过渡": {"en": "B · Playable", "zh": "B-可玩过渡", "ko": "B · 무난함"},
+    "C-常规更稳": {"en": "C · Standard Better", "zh": "C-常规更稳", "ko": "C · 일반 빌드 권장"},
+}
+
+
+def localize_anvil_tier(raw_tier: str, lang: str = "zh") -> str:
+    lcode = _norm_lang(lang)
+    entry = ANVIL_TIER_I18N.get(raw_tier)
+    if entry:
+        return entry.get(lcode, raw_tier)
+    return raw_tier
 
 # Key validated Phase 2A mechanics retained in regime-specific Stat Anvil models (compact to prevent overfitting X=2/3)
 _KEY_ANVIL_MECH_COLS = (
@@ -920,28 +939,83 @@ class StatAnvilAdvisor:
         model_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         return cls(payload, base_advisor=base_adv)
 
-    def resolve_champion(self, query: str | int) -> int:
+    def enrich_champion_i18n(self, i18n_map: dict[int, dict[str, Any]]) -> None:
+        """Inject localized EN/KO/ZH champion names and titles for runtime formatting & resolution."""
+        for cid, info in i18n_map.items():
+            c = self.champions.get(cid)
+            if c is None:
+                continue
+            if info.get("name_en"):
+                c["name_en"] = str(info["name_en"])
+            if info.get("title_en"):
+                c["title_en"] = str(info["title_en"])
+            if info.get("name_ko"):
+                c["name_ko"] = str(info["name_ko"])
+            if info.get("title_ko"):
+                c["title_ko"] = str(info["title_ko"])
+            if info.get("name_zh") and not c.get("name_zh"):
+                c["name_zh"] = str(info["name_zh"])
+            if info.get("title_zh") and not c.get("title_zh"):
+                c["title_zh"] = str(info["title_zh"])
         if self.base_advisor is not None:
-            return self.base_advisor.resolve_champion(query)
+            self.base_advisor.enrich_champion_i18n(i18n_map)
+
+    def _champ_name(self, cid: int, lang: str = "zh") -> str:
+        lcode = _norm_lang(lang)
+        c = self.champions.get(cid, {})
+        if lcode == "en":
+            return str(c.get("name_en") or c.get("champion_key") or c.get("name_zh") or cid)
+        if lcode == "ko":
+            return str(
+                c.get("name_ko") or c.get("name_en") or c.get("champion_key") or c.get("name_zh") or cid
+            )
+        return str(c.get("name_zh") or c.get("name_en") or cid)
+
+    def resolve_champion(self, query: str | int, *, lang: str = "zh") -> int:
+        lcode = _norm_lang(lang)
+        if self.base_advisor is not None:
+            return self.base_advisor.resolve_champion(query, lang=lcode)
         if isinstance(query, int):
             if query in self.champions:
                 return query
-            raise ValueError(f"Unknown champion_id: {query}")
+            if lcode == "en":
+                raise ValueError(f"Unknown champion_id: {query}")
+            if lcode == "ko":
+                raise ValueError(f"알 수 없는 챔피언 ID: {query}")
+            raise ValueError(f"未知的英雄 ID: {query}")
         q = str(query).strip()
         if q.isdigit() and int(q) in self.champions:
             return int(q)
         ql = q.lower().replace(" ", "").replace("'", "")
+        lookup_fields = (
+            "name_zh",
+            "title_zh",
+            "name_en",
+            "title_en",
+            "name_ko",
+            "title_ko",
+            "champion_key",
+        )
         for cid, c in self.champions.items():
-            for fn in ("name_zh", "title_zh", "name_en"):
-                if str(c.get(fn, "")).strip().lower().replace(" ", "").replace("'", "") == ql:
+            for fn in lookup_fields:
+                val = str(c.get(fn, "")).strip().lower().replace(" ", "").replace("'", "")
+                if val and val == ql:
                     return cid
         matches = [
             cid
             for cid, c in self.champions.items()
-            if ql in " ".join(str(c.get(f, "")) for f in ("name_zh", "title_zh", "name_en")).lower()
+            if ql
+            in " ".join(str(c.get(f, "")) for f in lookup_fields)
+            .lower()
+            .replace(" ", "")
+            .replace("'", "")
         ]
         if len(matches) == 1:
             return matches[0]
+        if lcode == "en":
+            raise ValueError(f"Could not uniquely resolve champion '{query}'.")
+        if lcode == "ko":
+            raise ValueError(f"챔피언 '{query}'을(를) 고유하게 식별할 수 없습니다.")
         raise ValueError(f"无法唯一解析英雄 '{query}'。")
 
     def get_champion_anvil_profile(self, champ_id: int) -> dict[str, Any]:
@@ -981,12 +1055,22 @@ class StatAnvilAdvisor:
         *,
         anvil_slots: int = 1,
         goal: str = "top3",
+        lang: str = "zh",
     ) -> list[AnvilSquadAssignment]:
         """Given 3 champions & X∈{1,2,3} anvil slots, rank all C(3, X) assignments of WHO should anvil."""
+        lcode = _norm_lang(lang)
         if len(champ_ids) != 3 or len(set(champ_ids)) != 3:
-            raise ValueError("evaluate_anvil_assignments requires 3 distinct champion IDs.")
+            if lcode == "en":
+                raise ValueError("evaluate_anvil_assignments requires 3 distinct champion IDs.")
+            if lcode == "ko":
+                raise ValueError("모루 역할 배정 평가는 서로 다른 챔피언 3명이 필요합니다.")
+            raise ValueError("锻体位分配评估需要恰好 3 名互不相同的英雄。")
         if anvil_slots not in (1, 2, 3):
-            raise ValueError("anvil_slots must be 1, 2, or 3.")
+            if lcode == "en":
+                raise ValueError("anvil_slots must be 1, 2, or 3.")
+            if lcode == "ko":
+                raise ValueError("목표 모루 인원(anvil_slots)은 1, 2 또는 3이어야 합니다.")
+            raise ValueError("锻体人数 X 必须为 1、2 或 3。")
 
         combos = list(combinations(champ_ids, anvil_slots))
         anv_lists = [list(c) for c in combos]
@@ -998,16 +1082,40 @@ class StatAnvilAdvisor:
             notes: list[str] = []
             for aid in a_ids:
                 c = self.champions[aid]
-                notes.append(
-                    f"锻体位 {c['name_zh']}: {c['anvil_tier']} "
-                    f"(ITT前3 {c['eb_anvil_top3']*100:.1f}%, 吃鸡 {c['eb_anvil_top1']*100:.1f}%, 成型率 {c['eb_sb_completion_rate']*100:.0f}%)"
-                )
+                cname = self._champ_name(aid, lcode)
+                tier_lbl = localize_anvil_tier(str(c["anvil_tier"]), lcode)
+                if lcode == "en":
+                    notes.append(
+                        f"Anvil {cname}: {tier_lbl} "
+                        f"(ITT Top-3 {c['eb_anvil_top3']*100:.1f}%, Top-1 {c['eb_anvil_top1']*100:.1f}%, SB {c['eb_sb_completion_rate']*100:.0f}%)"
+                    )
+                elif lcode == "ko":
+                    notes.append(
+                        f"모루 {cname}: {tier_lbl} "
+                        f"(ITT Top 3 {c['eb_anvil_top3']*100:.1f}%, 1등 {c['eb_anvil_top1']*100:.1f}%, 완성률 {c['eb_sb_completion_rate']*100:.0f}%)"
+                    )
+                else:
+                    notes.append(
+                        f"锻体位 {cname}: {tier_lbl} "
+                        f"(ITT前3 {c['eb_anvil_top3']*100:.1f}%, 吃鸡 {c['eb_anvil_top1']*100:.1f}%, 成型率 {c['eb_sb_completion_rate']*100:.0f}%)"
+                    )
             for eid in e_ids:
                 c = self.champions[eid]
+                cname = self._champ_name(eid, lcode)
+                arch_lbl = localize_archetype_name(str(c["top1_archetype"]), lcode)
                 metric_key = "eb_escort_x1_top3" if anvil_slots == 1 else "eb_escort_x2_top3"
-                notes.append(
-                    f"护航位 {c['name_zh']} ({c['top1_archetype']}): {anvil_slots}锻护航前3 {c[metric_key]*100:.1f}%"
-                )
+                if lcode == "en":
+                    notes.append(
+                        f"Escort {cname} ({arch_lbl}): X={anvil_slots} Escort Top-3 {c[metric_key]*100:.1f}%"
+                    )
+                elif lcode == "ko":
+                    notes.append(
+                        f"호위 {cname} ({arch_lbl}): X={anvil_slots} 호위 Top 3 {c[metric_key]*100:.1f}%"
+                    )
+                else:
+                    notes.append(
+                        f"护航位 {cname} ({arch_lbl}): {anvil_slots}锻护航前3 {c[metric_key]*100:.1f}%"
+                    )
             results.append(
                 AnvilSquadAssignment(
                     anvil_ids=a_ids,
@@ -1038,13 +1146,23 @@ class StatAnvilAdvisor:
         goal: str = "top3",
         top_n: int = 12,
         bottom_n: int = 5,
+        lang: str = "zh",
     ) -> AnvilRecommendationResult:
         """Given 2 picked teammates with anvil/escort roles and total X∈{1,2,3}, recommend Slot #3 & compare vs X=0."""
+        lcode = _norm_lang(lang)
         picked = list(fixed_anvil_ids) + list(fixed_escort_ids)
         if len(picked) != 2 or len(set(picked)) != 2:
-            raise ValueError("recommend_third_anchored requires exactly 2 distinct picked champions.")
+            if lcode == "en":
+                raise ValueError("recommend_third_anchored requires exactly 2 distinct picked champions.")
+            if lcode == "ko":
+                raise ValueError("모루 3픽 추천은 서로 다른 챔피언 2명이 필요합니다.")
+            raise ValueError("锚定锻体补位需要提供恰好 2 名互不相同的已选英雄。")
         if anvil_slots not in (1, 2, 3):
-            raise ValueError("anvil_slots must be 1, 2, or 3.")
+            if lcode == "en":
+                raise ValueError("anvil_slots must be 1, 2, or 3.")
+            if lcode == "ko":
+                raise ValueError("목표 모루 인원(anvil_slots)은 1, 2 또는 3이어야 합니다.")
+            raise ValueError("锻体人数 X 必须为 1、2 或 3。")
 
         rem_anvil = anvil_slots - len(fixed_anvil_ids)
         rem_escort = (3 - anvil_slots) - len(fixed_escort_ids)
@@ -1053,6 +1171,16 @@ class StatAnvilAdvisor:
         elif rem_anvil == 0 and rem_escort == 1:
             target_role = "escort"
         else:
+            if lcode == "en":
+                raise ValueError(
+                    f"Role anchor conflict: {len(fixed_anvil_ids)} Anvil + {len(fixed_escort_ids)} Escort slots "
+                    f"do not match target X={anvil_slots}."
+                )
+            if lcode == "ko":
+                raise ValueError(
+                    f"역할 고정 충돌: 모루 {len(fixed_anvil_ids)}명 + 호위 {len(fixed_escort_ids)}명 지정은 "
+                    f"목표 모루 인원 X={anvil_slots}과(와) 일치하지 않습니다."
+                )
             raise ValueError(
                 f"锚定冲突：已指定 {len(fixed_anvil_ids)} 个锻体位 + {len(fixed_escort_ids)} 个常规位，"
                 f"与目标总锻体数 X={anvil_slots} 不匹配。"
@@ -1074,7 +1202,12 @@ class StatAnvilAdvisor:
         x0_rank_map: dict[int, int] = {}
         if self.base_advisor is not None:
             res_x0 = self.base_advisor.recommend_third(
-                picked, exclude=list(exclude or []), sort_by="total", top_n=len(candidates), bottom_n=0
+                picked,
+                exclude=list(exclude or []),
+                sort_by="total",
+                top_n=len(candidates),
+                bottom_n=0,
+                lang=lcode,
             )
             for rank_i, rec in enumerate(res_x0.recommendations, start=1):
                 x0_rank_map[rec.champion_id] = rank_i
@@ -1092,26 +1225,68 @@ class StatAnvilAdvisor:
             reasons: list[str] = []
             if target_role == "anvil":
                 role_metric = float(c["eb_anvil_top3"])
-                reasons.append(
-                    f"锻体位评级 {c['anvil_tier']}（ITT前3 {c['eb_anvil_top3']*100:.1f}% / 吃鸡 {c['eb_anvil_top1']*100:.1f}%）"
-                )
-                reasons.append(f"碎片之刃成型率 {c['eb_sb_completion_rate']*100:.0f}%")
-                if float(c["eb_itt_lift_top1"]) >= 0.025:
-                    reasons.append(f"吃鸡率相对常规 {c['eb_itt_lift_top1']*100:+.1f}%")
+                tier_lbl = localize_anvil_tier(str(c["anvil_tier"]), lcode)
+                if lcode == "en":
+                    reasons.append(
+                        f"Anvil Tier {tier_lbl} (ITT Top-3 {c['eb_anvil_top3']*100:.1f}% / Top-1 {c['eb_anvil_top1']*100:.1f}%)"
+                    )
+                    reasons.append(f"Shardblade completion {c['eb_sb_completion_rate']*100:.0f}%")
+                    if float(c["eb_itt_lift_top1"]) >= 0.025:
+                        reasons.append(f"Top-1 lift vs Standard {c['eb_itt_lift_top1']*100:+.1f}%")
+                elif lcode == "ko":
+                    reasons.append(
+                        f"모루 티어 {tier_lbl} (ITT Top 3 {c['eb_anvil_top3']*100:.1f}% / 1등 {c['eb_anvil_top1']*100:.1f}%)"
+                    )
+                    reasons.append(f"조각의 검 완성률 {c['eb_sb_completion_rate']*100:.0f}%")
+                    if float(c["eb_itt_lift_top1"]) >= 0.025:
+                        reasons.append(f"일반 빌드 대비 1등률 {c['eb_itt_lift_top1']*100:+.1f}%")
+                else:
+                    reasons.append(
+                        f"锻体位评级 {tier_lbl}（ITT前3 {c['eb_anvil_top3']*100:.1f}% / 吃鸡 {c['eb_anvil_top1']*100:.1f}%）"
+                    )
+                    reasons.append(f"碎片之刃成型率 {c['eb_sb_completion_rate']*100:.0f}%")
+                    if float(c["eb_itt_lift_top1"]) >= 0.025:
+                        reasons.append(f"吃鸡率相对常规 {c['eb_itt_lift_top1']*100:+.1f}%")
             else:
                 e_key = "eb_escort_x1_top3" if anvil_slots == 1 else "eb_escort_x2_top3"
                 e_t1_key = "eb_escort_x1_top1" if anvil_slots == 1 else "eb_escort_x2_top1"
                 role_metric = float(c[e_key])
-                reasons.append(
-                    f"{anvil_slots}锻护航前3 {c[e_key]*100:.1f}% / 吃鸡 {c[e_t1_key]*100:.1f}%"
-                )
-                if anvil_slots == 1:
-                    reasons.append(f"带飞锻体成型率 {c['eb_escort_x1_carrier_sb']*100:.0f}%")
-                if anvil_slots == 2 and c["top1_archetype"] in ("法坦/抗性前排", "近战物理冲阵战士"):
-                    reasons.append("双锻局顶级前中期单人抗压兜底原型")
+                if lcode == "en":
+                    reasons.append(
+                        f"X={anvil_slots} Escort Top-3 {c[e_key]*100:.1f}% / Top-1 {c[e_t1_key]*100:.1f}%"
+                    )
+                    if anvil_slots == 1:
+                        reasons.append(
+                            f"Carrier Shardblade rate {c['eb_escort_x1_carrier_sb']*100:.0f}%"
+                        )
+                    if anvil_slots == 2 and c["top1_archetype"] in ("法坦/抗性前排", "近战物理冲阵战士"):
+                        reasons.append("Top solo early/mid-game stabilizer archetype for X=2 Anvil")
+                elif lcode == "ko":
+                    reasons.append(
+                        f"X={anvil_slots} 호위 Top 3 {c[e_key]*100:.1f}% / 1등 {c[e_t1_key]*100:.1f}%"
+                    )
+                    if anvil_slots == 1:
+                        reasons.append(
+                            f"아군 모루 완성률 {c['eb_escort_x1_carrier_sb']*100:.0f}%"
+                        )
+                    if anvil_slots == 2 and c["top1_archetype"] in ("法坦/抗性前排", "近战物理冲阵战士"):
+                        reasons.append("2모루 조합 최고의 초·중반 단독 버팀목 아키타입")
+                else:
+                    reasons.append(
+                        f"{anvil_slots}锻护航前3 {c[e_key]*100:.1f}% / 吃鸡 {c[e_t1_key]*100:.1f}%"
+                    )
+                    if anvil_slots == 1:
+                        reasons.append(f"带飞锻体成型率 {c['eb_escort_x1_carrier_sb']*100:.0f}%")
+                    if anvil_slots == 2 and c["top1_archetype"] in ("法坦/抗性前排", "近战物理冲阵战士"):
+                        reasons.append("双锻局顶级前中期单人抗压兜底原型")
 
             if shift is not None and shift >= 25:
-                reasons.append(f"相比常规0锻位次飙升 +{shift} 位")
+                if lcode == "en":
+                    reasons.append(f"Priority surged +{shift} ranks vs Normal X=0")
+                elif lcode == "ko":
+                    reasons.append(f"일반 0모루 대비 우선순위 +{shift}계단 급상승")
+                else:
+                    reasons.append(f"相比常规0锻位次飙升 +{shift} 位")
 
             scored.append(
                 AnvilCandidateRec(
@@ -1145,25 +1320,70 @@ class StatAnvilAdvisor:
         if reg_x and reg_0:
             d_t3 = (float(reg_x["top3_rate"]) - float(reg_0["top3_rate"])) * 100
             d_t1 = (float(reg_x["top1_rate"]) - float(reg_0["top1_rate"])) * 100
-            insights.append(
-                f"万局基准对比（X={anvil_slots} vs 0锻）：全队平均前 3 率 {d_t3:+.1f}%，但吃鸡率 {d_t1:+.2f}%（高方差搏上限格局）"
-            )
+            if lcode == "en":
+                insights.append(
+                    f"Regime benchmark (X={anvil_slots} vs X=0): Squad Top-3 rate {d_t3:+.1f}%, Top-1 rate {d_t1:+.2f}% (higher-variance ceiling trade-off)"
+                )
+            elif lcode == "ko":
+                insights.append(
+                    f"표본 기준 비교 (X={anvil_slots} vs 0모루): 팀 평균 Top 3 승률 {d_t3:+.1f}%, 1등률 {d_t1:+.2f}% (고변동성 우승 고점 구조)"
+                )
+            else:
+                insights.append(
+                    f"万局基准对比（X={anvil_slots} vs 0锻）：全队平均前 3 率 {d_t3:+.1f}%，但吃鸡率 {d_t1:+.2f}%（高方差搏上限格局）"
+                )
         if target_role == "escort" and anvil_slots == 1:
-            insights.append(
-                "1锻局常规护航位核心变化：规避纯被动低伤害软辅（1锻局护航前3暴跌至40.6%），优先选前中期能独立撑场面的法核/冲阵战士/射核或法坦保锻体成型"
-            )
+            if lcode == "en":
+                insights.append(
+                    "X=1 Escort shift: avoid passive low-damage enchanters (X=1 escort Top-3 drops sharply to 40.6%); prioritize early/mid-game carries, divers, or AP bruisers that buy rounds for the Anvil carrier to come online"
+                )
+            elif lcode == "ko":
+                insights.append(
+                    "1모루 호위 핵심 변화: 수동적 저화력 유틸 서포터(1모루 호위 Top 3 40.6%로 급락)를 피하고, 모루 담당이 완성될 때까지 초·중반 라운드를 버텨줄 메이지/돌진 전사/원딜 또는 AP 브루저를 우선 선택하세요"
+                )
+            else:
+                insights.append(
+                    "1锻局常规护航位核心变化：规避纯被动低伤害软辅（1锻局护航前3暴跌至40.6%），优先选前中期能独立撑场面的法核/冲阵战士/射核或法坦保锻体成型"
+                )
         elif target_role == "escort" and anvil_slots == 2:
-            insights.append(
-                "2锻局唯一常规兜底位核心变化：脆皮射手/法核极易在前中期直接暴毙（前3仅~37%），优先选法坦前排或冲阵战士单人拖回合（前3 41–43%、吃鸡 20–22.5%）"
-            )
+            if lcode == "en":
+                insights.append(
+                    "X=2 Solo Escort shift: squishy marksmen/mages often get eliminated early (~37% Top-3); prioritize an AP bruiser/tank or AD diver who can solo-stabilize early rounds (41–43% Top-3, 20–22.5% Top-1)"
+                )
+            elif lcode == "ko":
+                insights.append(
+                    "2모루 단독 호위 핵심 변화: 물몸 원딜/메이지는 초·중반에 조기 탈락하기 쉽습니다(Top 3 ~37%). 단독으로 라운드를 끌어줄 AP 브루저/탱커 또는 근접 돌진 전사를 우선하세요(Top 3 41–43%, 1등 20–22.5%)"
+                )
+            else:
+                insights.append(
+                    "2锻局唯一常规兜底位核心变化：脆皮射手/法核极易在前中期直接暴毙（前3仅~37%），优先选法坦前排或冲阵战士单人拖回合（前3 41–43%、吃鸡 20–22.5%）"
+                )
         elif target_role == "anvil" and anvil_slots == 3:
-            insights.append(
-                "全员3锻局核心变化：必须选择不吃单件核心装、前中期基础技能组能苟回合且全属性利用率高的锻体天选位（近战冲阵或AP盾法），严避依赖核心装的传统英雄"
-            )
+            if lcode == "en":
+                insights.append(
+                    "X=3 Full-Anvil shift: commit only to item-independent S/A-tier Anvil carriers with strong base kits and broad stat scaling (melee divers or AP bruisers); strictly avoid core-item-dependent champions"
+                )
+            elif lcode == "ko":
+                insights.append(
+                    "전원 3모루 핵심 변화: 코어 아이템 의존도가 낮고 기본 스킬셋으로 초·중반을 버티며 모든 능력치 효율이 높은 S/A티어 모루 특화 챔피언(근접 돌진형 또는 AP 브루저)을 선택하고 아이템 의존형 챔피언을 피하세요"
+                )
+            else:
+                insights.append(
+                    "全员3锻局核心变化：必须选择不吃单件核心装、前中期基础技能组能苟回合且全属性利用率高的锻体天选位（近战冲阵或AP盾法），严避依赖核心装的传统英雄"
+                )
         else:
-            insights.append(
-                "第 3 人为锻体位核心变化：优先选择 ITT 锻体成活率高且吃鸡净增显著的锻体天选核（如双界灵兔、阿木木、流光镜影、薇古丝、破败之王），避开传统强但锻体巨亏的装备依赖型英雄（如亚索、赛恩、奎桑提）"
-            )
+            if lcode == "en":
+                insights.append(
+                    "Slot #3 Anvil Carrier shift: prioritize S-tier ITT Anvil carriers with high Shardblade completion and strong Top-1 lift (e.g., Aurora, Amumu, Mel, Vex, Viego), and avoid item-reliant champions that lose heavily on Anvils (e.g., Yasuo, Sion, K'Sante)"
+                )
+            elif lcode == "ko":
+                insights.append(
+                    "3픽 모루 담당 핵심 변화: ITT 조각의 검 완성률과 1등률 증분이 뛰어난 S티어 모루 핵심 챔피언(오로라, 아무무, 멜, 벡스, 비에고 등)을 우선 선택하고, 모루 효율이 크게 떨어지는 아이템 의존형 챔피언(야스오, 사이온, 크산테 등)을 피하세요"
+                )
+            else:
+                insights.append(
+                    "第 3 人为锻体位核心变化：优先选择 ITT 锻体成活率高且吃鸡净增显著的锻体天选核（如双界灵兔、阿木木、流光镜影、薇古丝、破败之王），避开传统强但锻体巨亏的装备依赖型英雄（如亚索、赛恩、奎桑提）"
+                )
 
         return AnvilRecommendationResult(
             anvil_slots=anvil_slots,

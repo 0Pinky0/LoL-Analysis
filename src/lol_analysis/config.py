@@ -91,6 +91,7 @@ class WebConfig(BaseModel):
     riot_txt_file: str = "riot.txt"
     player_cache_ttl_seconds: int = 600
     live_player_match_limit: int = 8
+    enable_local_anvil: bool = False
 
 
 class Settings(BaseModel):
@@ -184,11 +185,27 @@ def platform_to_regional(platform: str) -> str:
     return PLATFORM_TO_REGIONAL[norm]
 
 
+def _load_dotenv_if_present(dotenv_path: Path) -> None:
+    """Load simple KEY=VALUE pairs from `.env` into `os.environ` without overwriting existing env vars."""
+    if not dotenv_path.exists():
+        return
+    for raw_line in dotenv_path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key:
+            os.environ.setdefault(key, val)
+
+
 def load_settings(
     config_path: Path | str | None = None,
     project_root: Path | str | None = None,
 ) -> Settings:
     root = Path(project_root).resolve() if project_root else Path.cwd().resolve()
+    _load_dotenv_if_present(root / ".env")
     cfg_file = Path(config_path) if config_path else (root / "config" / "settings.yaml")
     raw_data: dict[str, Any] = {}
     if cfg_file.exists():
